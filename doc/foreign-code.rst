@@ -433,16 +433,21 @@ Language servers such as `clangd <https://clangd.llvm.org/>`_ and `ccls
 provide code navigation, completion, and diagnostics for C and C++ sources.
 Dune can generate this file for you.
 
-When using ``(lang dune 3.23)`` or later, ``dune build @check`` produces a
+.. versionchanged:: 3.26
+   Generation is now opt-in. To enable it, add the following to the workspace
+   root's ``dune-project`` (requires Dune language 3.26 or later):
+
+   .. code:: dune
+
+      (generate_compile_commands true)
+
+When enabled, ``dune build @check`` produces a
 `compilation database <https://clang.llvm.org/docs/JSONCompilationDatabase.html>`_
 covering all C and C++ sources declared via ``foreign_stubs``,
 ``foreign_library``, and ctypes stanzas in the workspace. The file is promoted
 to the workspace root so that editors can find it without configuration. Running
 ``dune clean`` removes it. You can also build the file directly with
-``dune build compile_commands.json``. Projects without foreign stanzas do not
-produce a database. An explicit rule for ``compile_commands.json`` takes
-precedence over automatic generation. If all foreign stanzas are disabled,
-Dune preserves an existing database or generates an empty one if none exists.
+``dune build compile_commands.json``.
 
 Each entry records the full compiler invocation that Dune would use for that
 source file, including the C compiler, base flags from ``ocamlc -config``,

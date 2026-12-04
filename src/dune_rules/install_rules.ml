@@ -515,27 +515,17 @@ end = struct
            if not exes.optional
            then Memo.return true
            else
+             (* If preprocessors fail to resolve, this fails rather than
+                skipping the optional executable. *)
              let* compile_info =
-               let dune_version = Scope.project scope |> Dune_project.dune_version in
-               let libs = Scope.libs scope in
-               (* This is wrong. If the preprocessors fail to resolve, we
-                  shouldn't install the binary rather than failing outright. *)
-               let+ pps =
-                 Lib.DB.pps_for_preprocessing libs exes.buildable.preprocess.config
-               in
-               Lib.DB.resolve_user_written_deps
-                 libs
-                 ~forbidden_libraries:[]
-                 (Executables.exe_target exes)
-                 exes.buildable.libraries
-                 ~allow_unused_libraries:exes.buildable.allow_unused_libraries
-                 ~pps
-                 ~dune_version
-                 ~allow_overlaps:exes.buildable.allow_overlapping_dependencies
+               Scope.resolve_executable_deps scope ~db:(Scope.libs scope) exes
              in
              let+ requires = Lib.Compile.direct_requires compile_info ~for_:Ocaml in
              Resolve.is_ok requires)
-      | Rocq_stanza.Theory.T d -> Memo.return (Option.is_some d.package)
+      | Rocq_stanza.Theory.T d ->
+        if Option.is_some d.package
+        then Expander.eval_blang expander d.enabled_if
+        else Memo.return false
       | _ -> Memo.return false
     in
     Option.some_if keep stanza
@@ -549,34 +539,41 @@ end = struct
   let entries_of_install_stanza ~dir ~expander ~package_db (install_conf : Install_conf.t)
     =
     let expand = Expander.No_deps.expand expander ~mode:Single in
-    let make_entry =
-      let section = Package_db.section_of_site package_db in
-      fun fb ~kind ->
-        let src = File_binding.Expanded.src fb in
-        let dst = File_binding.Expanded.dst fb in
+    let make_entry ~kind fb =
+      let src = File_binding.Expanded.src fb in
+      let dst = File_binding.Expanded.dst fb in
+      let loc = File_binding.Expanded.src_loc fb in
+      let* entry =
         Install_entry_with_site.make_with_site
-          ?dst
-          ~kind
           (snd install_conf.section)
-          section
+          ?dst
+          (Package_db.section_of_site package_db)
+          ~kind
           src
+      in
+      let+ () =
+        match kind with
+        | File | Directory -> Memo.return ()
+        | Source_tree ->
+          let src = Path.Build.drop_build_context_exn entry.src in
+          let+ dir = Source_tree.find_dir src in
+          if Option.is_none dir
+          then (
+            let msg = Pp.text "This source directory does not exist" in
+            User_error.raise ~loc [ msg ])
+      in
+      Install.Entry.Sourced.Unexpanded.create ~loc entry
     in
     let+ files =
       Install_entry.File.to_file_bindings_expanded install_conf.files ~expand ~dir
-      >>= Memo.List.map ~f:(fun fb ->
-        let+ entry = make_entry ~kind:File fb in
-        let loc = File_binding.Expanded.src_loc fb in
-        Install.Entry.Sourced.Unexpanded.create ~loc entry)
+      >>= Memo.List.map ~f:(make_entry ~kind:File)
     and+ files_from_dirs =
       Install_entry.Dir.to_file_bindings_expanded
         install_conf.dirs
         ~expand
         ~dir
         ~relative_dst_path_starts_with_parent_error_when:`Deprecation_warning_from_3_11
-      >>= Memo.List.map ~f:(fun fb ->
-        let loc = File_binding.Expanded.src_loc fb in
-        let+ entry = make_entry ~kind:Directory fb in
-        Install.Entry.Sourced.Unexpanded.create ~loc entry)
+      >>= Memo.List.map ~f:(make_entry ~kind:Directory)
     and+ source_trees =
       (* There's no deprecation warning when a relative destination path
          starts with a parent in this feature. It's safe to raise an error in
@@ -587,17 +584,7 @@ end = struct
         ~expand
         ~dir
         ~relative_dst_path_starts_with_parent_error_when:`Always_error
-      >>= Memo.List.map ~f:(fun fb ->
-        let loc = File_binding.Expanded.src_loc fb in
-        let* entry = make_entry ~kind:Source_tree fb in
-        let+ () =
-          Source_tree.find_dir (Path.Build.drop_build_context_exn entry.src)
-          >>| function
-          | Some _ -> ()
-          | None ->
-            User_error.raise ~loc [ Pp.text "This source directory does not exist" ]
-        in
-        Install.Entry.Sourced.Unexpanded.create ~loc entry)
+      >>= Memo.List.map ~f:(make_entry ~kind:Source_tree)
     in
     List.rev_concat [ files; files_from_dirs; source_trees ]
   ;;
@@ -1317,7 +1304,7 @@ struct
     let runs_process = false
     let can_run_in_action_runner = false
     let bimap (entries, dst) _ g = entries, g dst
-    let is_useful_to ~memoize = memoize
+    let is_useful_to_memoize = true
     let encode (_entries, dst) _path target : Sexp.t = List [ target dst ]
 
     let make_entry entry path comps =

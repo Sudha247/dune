@@ -86,11 +86,13 @@ type t =
   ; executables_implicit_empty_intf : bool
   ; accept_alternative_dune_file_name : bool
   ; generate_opam_files : bool
+  ; generate_compile_commands : bool
   ; warnings : Warning.Settings.t
   ; use_standard_c_and_cxx_flags : bool option
   ; dialects : Dialect.DB.t
   ; explicit_js_mode : bool
   ; format_config : Format_config.t option
+  ; format_generated_corrections : bool
   ; subst_config : (Loc.t * Subst_config.t) option
   ; strict_package_deps : bool
   ; allow_approximate_merlin : Loc.t option
@@ -140,11 +142,13 @@ let implicit_transitive_deps t ocaml_version =
 ;;
 
 let generate_opam_files t = t.generate_opam_files
+let generate_compile_commands t = t.generate_compile_commands
 let warnings t = t.warnings
 let set_generate_opam_files generate_opam_files t = { t with generate_opam_files }
 let use_standard_c_and_cxx_flags t = t.use_standard_c_and_cxx_flags
 let dialects t = t.dialects
 let explicit_js_mode t = t.explicit_js_mode
+let format_generated_corrections t = t.format_generated_corrections
 let dune_version t = t.dune_version
 
 let to_dyn
@@ -164,11 +168,13 @@ let to_dyn
       ; executables_implicit_empty_intf
       ; accept_alternative_dune_file_name
       ; generate_opam_files
+      ; generate_compile_commands
       ; warnings
       ; use_standard_c_and_cxx_flags
       ; dialects
       ; explicit_js_mode
       ; format_config
+      ; format_generated_corrections
       ; subst_config
       ; strict_package_deps
       ; allow_approximate_merlin
@@ -198,11 +204,13 @@ let to_dyn
     ; "executables_implicit_empty_intf", bool executables_implicit_empty_intf
     ; "accept_alternative_dune_file_name", bool accept_alternative_dune_file_name
     ; "generate_opam_files", bool generate_opam_files
+    ; "generate_compile_commands", bool generate_compile_commands
     ; "warnings", Warning.Settings.to_dyn warnings
     ; "use_standard_c_and_cxx_flags", option bool use_standard_c_and_cxx_flags
     ; "dialects", Dialect.DB.to_dyn dialects
     ; "explicit_js_mode", bool explicit_js_mode
     ; "format_config", option Format_config.to_dyn format_config
+    ; "format_generated_corrections", bool format_generated_corrections
     ; "subst_config", option Toggle.to_dyn (Option.map ~f:snd subst_config)
     ; "strict_package_deps", bool strict_package_deps
     ; "pins", Pin_stanza.Project.to_dyn pins
@@ -594,11 +602,13 @@ let infer ~dir info packages =
   ; extension_args
   ; parsing_context
   ; generate_opam_files = false
+  ; generate_compile_commands = false
   ; warnings = Warning.Settings.empty
   ; use_standard_c_and_cxx_flags = use_standard_c_and_cxx_flags_default ~lang
   ; dialects = Dialect.DB.builtin
   ; explicit_js_mode
   ; format_config = None
+  ; format_generated_corrections = false
   ; subst_config = None
   ; strict_package_deps
   ; cram
@@ -625,11 +635,13 @@ let encode : t -> Dune_sexp.t list =
       ; executables_implicit_empty_intf
       ; accept_alternative_dune_file_name
       ; generate_opam_files
+      ; generate_compile_commands
       ; warnings = _
       ; use_standard_c_and_cxx_flags
       ; dialects
       ; explicit_js_mode
       ; format_config
+      ; format_generated_corrections
       ; strict_package_deps
       ; cram
       ; subst_config
@@ -665,6 +677,7 @@ let encode : t -> Dune_sexp.t list =
     List.filter_opt
       [ flag "generate_opam_files" generate_opam_files (fun ~lang:_ ->
           not generate_opam_files)
+      ; flag "generate_compile_commands" generate_compile_commands (fun ~lang:_ -> false)
       ; (if
            Implicit_transitive_deps.Stanza.equal
              implicit_transitive_deps
@@ -683,6 +696,8 @@ let encode : t -> Dune_sexp.t list =
           executables_implicit_empty_intf
           executables_implicit_empty_intf_default
       ; flag "strict_package_deps" strict_package_deps strict_package_deps_default
+      ; flag "format_generated_corrections" format_generated_corrections (fun ~lang:_ ->
+          false)
       ; flag'
           "accept_alternative_dune_file_name"
           accept_alternative_dune_file_name
@@ -968,6 +983,11 @@ let parse ~dir ~(lang : Lang.Instance.t) ~file =
   and+ () = Versioned_file.no_more_lang
   and+ generate_opam_files =
     field_o_b "generate_opam_files" ~check:(Syntax.since Stanza.syntax (1, 10))
+  and+ generate_compile_commands =
+    field
+      "generate_compile_commands"
+      ~default:false
+      (Syntax.since Stanza.syntax (3, 26) >>> bool)
   and+ use_standard_c_and_cxx_flags =
     field_o_b "use_standard_c_and_cxx_flags" ~check:(Syntax.since Stanza.syntax (2, 8))
   and+ dialects =
@@ -975,6 +995,11 @@ let parse ~dir ~(lang : Lang.Instance.t) ~file =
   and+ explicit_js_mode =
     field_o_b "explicit_js_mode" ~check:(Syntax.since Stanza.syntax (1, 11))
   and+ format_config = Format_config.field ~since:(2, 0)
+  and+ format_generated_corrections =
+    field
+      "format_generated_corrections"
+      ~default:false
+      (Syntax.since Stanza.syntax (3, 26) >>> bool)
   and+ subst_config = Subst_config.field
   and+ strict_package_deps =
     field_o_b "strict_package_deps" ~check:(Syntax.since Stanza.syntax (2, 3))
@@ -1098,11 +1123,13 @@ let parse ~dir ~(lang : Lang.Instance.t) ~file =
     ; executables_implicit_empty_intf
     ; accept_alternative_dune_file_name
     ; generate_opam_files
+    ; generate_compile_commands
     ; warnings
     ; use_standard_c_and_cxx_flags
     ; dialects
     ; explicit_js_mode
     ; format_config
+    ; format_generated_corrections
     ; subst_config
     ; strict_package_deps
     ; allow_approximate_merlin

@@ -87,9 +87,11 @@ and t =
   ; ocaml : Ocaml_toolchain.t Memo.t
   ; findlib_paths : Path.t list Memo.Lazy.t
   ; default_ocamlpath : Path.t list Memo.Lazy.t
+  ; installed_env : Env.t Memo.Lazy.t
   ; build_context : Build_context.t
   ; builder : builder
-  ; which : Filename.t -> Path.t option Memo.t
+  ; which_narrowed_to_packages :
+      packages:Package.Name.Selection.t -> Filename.t -> Path.t option Memo.t
   }
 
 let default_target_exec ~target_exec toolchain =
@@ -200,10 +202,24 @@ let cms_cmt_dependency t = t.builder.cms_cmt_dependency
 let equal x y = Context_name.equal x.builder.name y.builder.name
 let hash t = Context_name.hash t.builder.name
 let build_context t = t.build_context
-let which t fname = t.which fname
+
+let which_narrowed_to_packages t ~packages fname =
+  t.which_narrowed_to_packages ~packages fname
+;;
+
+let which_in_path t fname = Which.which ~path:t.builder.path fname
+
+let which t fname =
+  which_narrowed_to_packages t ~packages:Package.Name.Selection.All fname
+  >>= function
+  | Some p -> Memo.return (Some p)
+  | None -> which_in_path t fname
+;;
+
 let name t = t.builder.name
 let path t = t.builder.path
-let installed_env t = t.builder.env
+let base_env t = t.builder.env
+let installed_env t = Memo.Lazy.force t.installed_env
 let to_dyn_concise t : Dyn.t = Context_name.to_dyn t.builder.name
 let compare a b = Context_name.compare a.builder.name b.builder.name
 
@@ -419,30 +435,35 @@ let create (builder : Builder.t) ~(kind : Kind.t) =
               (Context_name.to_string builder.name))
           (fun () ->
              let+ current_env = builder.env
-             and+ pkg_env = Pkg_rules.exported_env builder.name in
-             Env_path.extend_env_concat_path current_env pkg_env)
+             and+ pkg_env = Pkg_rules.exported_env builder.name
+             and+ compiler_bin_paths = Pkg_rules.compiler_bin_paths builder.name in
+             (* Actions must declare the executables they use from the lock dir
+                so that they are rerun when those change. We make an exception
+                for the compiler, as build scripts expect [ocamlc] and friends
+                to be the compiler of the build rather than the system
+                one. Actions do not depend on the compiler package for that
+                matter, so an action running the compiler through [PATH] without
+                declaring it is not rerun when the compiler changes. *)
+             let pkg_env = Env.remove pkg_env ~var:Env_path.var in
+             Env_path.extend_env_concat_path current_env pkg_env
+             |> Env_path.cons_multi ~dirs:compiler_bin_paths)
         |> Memo.Lazy.force
       in
       { builder with env }
   in
   let which_outside_lockdir = Which.which ~path:builder.path in
-  let which =
+  let which_narrowed_to_packages =
     match kind with
-    | Default | Opam _ -> which_outside_lockdir
+    | Default | Opam _ -> fun ~packages:_ _ -> Memo.return None
     | Lock _ ->
-      let which = Staged.unstage @@ Pkg_rules.which builder.name in
-      fun prog ->
+      fun ~packages prog ->
         Memo.push_stack_frame
           ~human_readable_description:(fun () ->
             Pp.textf
               "looking up binary %S in context %S"
               (Filename.to_string prog)
               (Context_name.to_string builder.name))
-          (fun () ->
-             which prog
-             >>= function
-             | Some p -> Memo.return (Some p)
-             | None -> Which.which ~path:builder.path prog)
+          (fun () -> Pkg_rules.which ~packages builder.name prog)
   in
   let ocamlpath =
     Memo.lazy_
@@ -467,7 +488,16 @@ let create (builder : Builder.t) ~(kind : Kind.t) =
          let findlib_toolchain =
            Option.map builder.findlib_toolchain ~f:Context_name.to_string
          in
-         Findlib_config.discover_from_env ~env ~which ~ocamlpath ~findlib_toolchain)
+         Findlib_config.discover_from_env
+           ~env
+             (* [discover_from_env] uses this to locate [ocamlfind] when it has
+                to locate [findlib.conf], which it only does when cross
+                compiling. Package management has no cross compilation support,
+                so we can avoid looking in the lock directory.
+              CR-someday punchagan: revisit when the two ever work together. *)
+           ~which:which_outside_lockdir
+           ~ocamlpath
+           ~findlib_toolchain)
   in
   let ocaml_and_build_env_kind =
     Memo.Lazy.create
@@ -537,6 +567,15 @@ let create (builder : Builder.t) ~(kind : Kind.t) =
   in
   { kind
   ; builder
+  ; installed_env =
+      Memo.Lazy.create ~name:"context-installed-env-with-lock-dir-path" (fun () ->
+        let* env = builder.env in
+        let+ bin_path =
+          Pkg_rules.bin_paths_for_packages
+            ~packages:Package.Name.Selection.All
+            builder.name
+        in
+        Env_path.cons_multi env ~dirs:bin_path)
   ; build_dir = Context_name.build_dir builder.name
   ; ocaml = Memo.of_thunk (fun () -> Memo.Lazy.force ocaml_and_build_env_kind >>| fst)
   ; findlib_paths =
@@ -546,7 +585,7 @@ let create (builder : Builder.t) ~(kind : Kind.t) =
         ocamlpath @ default_ocamlpath)
   ; default_ocamlpath
   ; build_context = Build_context.create ~name:builder.name
-  ; which
+  ; which_narrowed_to_packages
   }
 ;;
 
@@ -599,7 +638,7 @@ module Group = struct
   let default (builder : Builder.t) ~lock ~targets =
     let* path =
       let+ env = builder.env in
-      Env_path.path env
+      Env_path.path (Global.remove_build_dir_from_env env)
     in
     let+ (kind : Kind.t) =
       if lock
@@ -629,8 +668,8 @@ module Group = struct
       match Env.Map.find vars Env_path.var with
       | None ->
         (* CR-someday rgrinberg: Is this even possible? *)
-        Env_path.path env
-      | Some s -> Bin.parse_path s
+        Env_path.path (Global.remove_build_dir_from_env env)
+      | Some s -> Bin.parse_path (Global.remove_build_dir_from_path s)
     in
     let builder = { builder with path; env = Memo.return (Env.extend env ~vars) } in
     create builder ~kind:(Opam switch) ~targets

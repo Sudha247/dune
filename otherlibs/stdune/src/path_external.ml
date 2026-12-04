@@ -1,5 +1,6 @@
 open Path0
 module Table = String.Table
+include Path0.Extension
 
 type t = string
 
@@ -8,7 +9,6 @@ let repr = Repr.view Repr.string ~to_:to_string
 let equal = String.equal
 let hash = String.hash
 let compare = String.compare
-let extend_basename t ~suffix = t ^ Filename.to_string suffix
 
 let of_string t =
   if Filename.is_relative t
@@ -70,23 +70,6 @@ let parent_exn t =
   | Some p -> p
 ;;
 
-let extension t = Stdlib.Filename.extension t |> Filename.Extension.Or_empty.of_string_exn
-
-let split_extension t =
-  let ext = extension t in
-  Filename.Extension.Or_empty.drop_suffix t ext, ext
-;;
-
-let set_extension t ~ext =
-  let base, _ = split_extension t in
-  base ^ Filename.Extension.to_string ext
-;;
-
-let map_extension t ~f =
-  let base, ext = split_extension t in
-  base ^ Filename.Extension.Or_empty.to_string (f ext)
-;;
-
 let cwd () = Sys.getcwd ()
 let initial_cwd = Fpath.initial_cwd
 let as_local t = "." ^ t
@@ -114,6 +97,16 @@ let reach t ~from =
 
 let of_filename_relative_to_initial_cwd fn =
   if Filename.is_relative fn then relative initial_cwd fn else of_string fn
+;;
+
+let rec normalize t =
+  match Unix.realpath t with
+  | t -> t
+  | exception Unix.Unix_error _ ->
+    let parent = Filename.dirname t in
+    if String.equal parent t
+    then t
+    else Filename.concat (normalize parent) (Filename.basename t)
 ;;
 
 include (

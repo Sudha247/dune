@@ -63,24 +63,63 @@ module Sandbox = struct
   ;;
 end
 
-let limit_output output ~n =
-  let message = "TRUNCATED BY DUNE" in
-  let noutput = String.length output in
-  if noutput <= n
-  then output
+let truncate_output source ~n =
+  let length =
+    match source with
+    | `String contents -> Int64.of_int (String.length contents)
+    | `Channel ic -> Stdlib.LargeFile.in_channel_length ic
+  in
+  let read pos length =
+    match source with
+    | `String contents ->
+      String.sub contents ~pos:(Int64.to_int pos) ~len:(Int64.to_int length)
+    | `Channel ic ->
+      Stdlib.LargeFile.seek_in ic pos;
+      really_input_string ic (Int64.to_int length)
+  in
+  if Int64.compare length (Int64.of_int n) <= 0
+  then (
+    match source with
+    | `String contents -> contents
+    | `Channel _ -> read 0L length)
   else (
+    let rec index_from pos char =
+      if Int64.compare pos length >= 0
+      then None
+      else (
+        let count = Int64.min 4096L (Int64.sub length pos) in
+        match String.index (read pos count) char with
+        | None -> index_from (Int64.add pos count) char
+        | Some index -> Some (Int64.add pos (Int64.of_int index)))
+    in
+    let rec rindex_from pos char =
+      if Int64.compare pos 0L < 0
+      then None
+      else (
+        let stop = Int64.succ pos in
+        let start = Int64.max 0L (Int64.sub stop 4096L) in
+        match String.rindex (read start (Int64.sub stop start)) char with
+        | None -> rindex_from (Int64.pred start) char
+        | Some index -> Some (Int64.add start (Int64.of_int index)))
+    in
+    let message = "...TRUNCATED BY DUNE..." in
     match
-      ( String.index_from output (n / 2) '\n'
-      , String.rindex_from output (noutput - 1 - (n / 2)) '\n' )
+      let half = Int64.of_int (n / 2) in
+      index_from half '\n', rindex_from (Int64.sub (Int64.pred length) half) '\n'
     with
-    | Some i1, Some i2 when i1 < i2 ->
+    | Some first, Some last when Int64.compare first last < 0 ->
       String.concat
         ~sep:""
-        [ String.take output (i1 + 1); "..."; message; "..."; String.drop output i2 ]
+        [ read 0L (Int64.succ first); message; read last (Int64.sub length last) ]
     | _ ->
-      let message = "\n..." ^ message ^ "...\n" in
-      let output = String.take output (n - String.length message |> max 0) in
-      output ^ message)
+      let message = "\n" ^ message ^ "\n" in
+      read 0L (Int64.of_int (max 0 (n - String.length message))) ^ message)
+;;
+
+let read_output path ~n =
+  match Stdune.Io.read_file_if_small path ~max_size:n |> Result.ok_exn with
+  | Some contents -> contents
+  | None -> Stdune.Io.with_file_in path ~f:(fun ic -> truncate_output (`Channel ic) ~n)
 ;;
 
 module Failure_mode = struct
@@ -167,10 +206,9 @@ module Io = struct
 
   let channel_of_descr : type a. Fd.t -> a mode -> a channel =
     fun fd mode ->
-    let fd = Fd.unsafe_to_unix_file_descr fd in
     match mode with
-    | In -> In_chan (Unix.in_channel_of_descr fd)
-    | Out -> Out_chan (Unix.out_channel_of_descr fd)
+    | In -> In_chan (Fd.to_in_channel fd)
+    | Out -> Out_chan (Fd.to_out_channel fd)
   ;;
 
   let close_channel : type a. a channel -> unit = function
@@ -285,17 +323,84 @@ module Io = struct
     | Terminal { output_limit; _ } -> output_limit
     | _ -> Action_output_limit.default
   ;;
+
+  let captured_stdout_policy t =
+    if !Clflags.capture_outputs then output_on_success t else Print
+  ;;
+
+  let check_stdout ~loc contents =
+    if not (String.is_empty contents)
+    then
+      User_error.raise
+        ~loc
+        [ Pp.text "Action produced unexpected output on stdout."; Pp.verbatim contents ]
+  ;;
+
+  let write_stdout t ~loc contents =
+    match captured_stdout_policy t with
+    | Print -> output_string (out_channel t) contents
+    | Swallow -> ()
+    | Must_be_empty ->
+      check_stdout ~loc (truncate_output (`String contents) ~n:(output_limit t))
+  ;;
+
+  let cat t ~loc paths =
+    let copy_files out =
+      List.iter paths ~f:(fun path ->
+        Stdune.Io.with_file_in path ~f:(fun input -> Stdune.Io.copy_channels input out))
+    in
+    match captured_stdout_policy t with
+    | Print -> copy_files (out_channel t)
+    | (Swallow | Must_be_empty) as policy ->
+      let path = Temp.create File ~prefix:"dune" ~suffix:"stdout" in
+      Exn.protect
+        ~finally:(fun () -> Temp.destroy File path)
+        ~f:(fun () ->
+          match Stdune.Io.with_file_out path ~f:copy_files with
+          | () ->
+            (match policy with
+             | Print | Swallow -> ()
+             | Must_be_empty -> check_stdout ~loc (read_output path ~n:(output_limit t)))
+          | exception exn ->
+            let exn = Exn_with_backtrace.capture exn in
+            output_string (out_channel t) (read_output path ~n:(output_limit t));
+            flush t;
+            Exn_with_backtrace.reraise exn)
+  ;;
 end
 
 module Build = struct
+  type rule_plugin =
+    { initialized : unit Rpc.Server.Session.t option Fiber.Ivar.t
+    ; exited : unit Fiber.Ivar.t
+    }
+
   type t =
     { run_id : Run_id.t
     ; cancellation : Fiber.Cancel.t
     ; action_runner : Action_runner.t option
+    ; mutable rule_plugins : rule_plugin list
     }
 
   let create ~action_runner ~run_id ~cancellation =
-    { run_id; cancellation; action_runner }
+    { run_id; cancellation; action_runner; rule_plugins = [] }
+  ;;
+
+  let register_rule_plugin t ~initialized ~exited =
+    t.rule_plugins <- { initialized; exited } :: t.rule_plugins
+  ;;
+
+  let complete_rule_plugins t =
+    let plugins = t.rule_plugins in
+    t.rule_plugins <- [];
+    Fiber.parallel_iter plugins ~f:(fun { initialized; exited } ->
+      let* session = Fiber.Ivar.read initialized in
+      let* () =
+        match session with
+        | None -> Fiber.return ()
+        | Some session -> Rpc.Server.Session.close session
+      in
+      Fiber.Ivar.read exited)
   ;;
 
   let run_id t = t.run_id
@@ -307,9 +412,7 @@ module Build = struct
   let with_ t f =
     let previous = !current in
     current := Some t;
-    Fiber.finalize f ~finally:(fun () ->
-      current := previous;
-      Fiber.return ())
+    Fiber.finalize_now f ~finally:(fun () -> current := previous)
   ;;
 
   let cancel_current () =
@@ -794,7 +897,7 @@ module Result = struct
       | No_capture -> ""
       | Read s -> s
       | File p ->
-        let contents = Stdune.Io.read_file_exn p |> limit_output ~n:t.limit in
+        let contents = read_output p ~n:t.limit in
         Temp.destroy File p;
         t.state <- Read contents;
         contents
@@ -818,6 +921,100 @@ module Result = struct
         | Some p -> File p
       in
       { state; on_success; limit; unexpected_output = false }
+    ;;
+
+    let%expect_test "captured output truncation" =
+      let path = Temp.create File ~prefix:"dune" ~suffix:"output" in
+      Exn.protect
+        ~finally:(fun () -> Temp.destroy File path)
+        ~f:(fun () ->
+          let read contents n =
+            Stdune.Io.write_file_exn path contents;
+            get (make (Some path) ~on_success:Print ~limit:n)
+          in
+          Printf.printf "empty: %S\n" (read "" 0);
+          Printf.printf "under limit: %S\n" (read "short\n" 100);
+          Printf.printf "at limit: %S\n" (read "short\n" 6);
+          Printf.printf "over limit: %S\n" (read "short\n" 5);
+          Printf.printf "zero limit: %S\n" (read "short\n" 0);
+          Printf.printf "single line: %S\n" (read (String.make 100 'x') 30);
+          let lines =
+            List.init 100 ~f:(fun i -> sprintf "%02d\n" i) |> String.concat ~sep:""
+          in
+          Printf.printf "lines:\n%s" (read lines 40);
+          Printf.printf
+            "long lines: %S\n"
+            (read (String.make 100 'x' ^ "\n" ^ String.make 100 'y') 30);
+          let overlapping =
+            List.init 20 ~f:(fun i -> sprintf "%02d\n" i) |> String.concat ~sep:""
+          in
+          Printf.printf "overlapping windows:\n%s" (read overlapping 40);
+          [%expect
+            {|
+            empty: ""
+            under limit: "short\n"
+            at limit: "short\n"
+            over limit: "\n...TRUNCATED BY DUNE...\n"
+            zero limit: "\n...TRUNCATED BY DUNE...\n"
+            single line: "xxxxx\n...TRUNCATED BY DUNE...\n"
+            lines:
+            00
+            01
+            02
+            03
+            04
+            05
+            06
+            ...TRUNCATED BY DUNE...
+            93
+            94
+            95
+            96
+            97
+            98
+            99
+            long lines: "xxxxx\n...TRUNCATED BY DUNE...\n"
+            overlapping windows:
+            00
+            01
+            02
+            03
+            04
+            05
+            06
+            ...TRUNCATED BY DUNE...
+            13
+            14
+            15
+            16
+            17
+            18
+            19
+            |}])
+    ;;
+
+    let%expect_test "truncation with long lines around the cut points" =
+      let path = Temp.create File ~prefix:"dune" ~suffix:"output" in
+      Exn.protect
+        ~finally:(fun () -> Temp.destroy File path)
+        ~f:(fun () ->
+          let contents =
+            "header\n"
+            ^ String.make 40 'x'
+            ^ "\nmiddle\n"
+            ^ String.make 40 'y'
+            ^ "\ntail\n"
+          in
+          Stdune.Io.write_file_exn path contents;
+          print_string (get (make (Some path) ~on_success:Print ~limit:30));
+          [%expect
+            {|
+            header
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            ...TRUNCATED BY DUNE...
+            yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+            tail
+            |}])
     ;;
 
     let check_unexpected_output_and_swallow_on_success t =
@@ -985,6 +1182,18 @@ let await ?cancellation ~timeout { response_file; pid; is_process_group_leader; 
   process_info, termination_reason
 ;;
 
+let actions_nice =
+  Config.make
+    ~name:"actions_nice"
+    ~of_string:(function
+      | "none" -> Ok None
+      | value ->
+        (match Option.bind (Int.of_string value) ~f:Spawn.Nice.of_int with
+         | Some nice -> Ok (Some nice)
+         | None -> Error "expected \"none\" or an integer between 0 and 19"))
+    ~default:(Spawn.Nice.of_int 5)
+;;
+
 let spawn
       ?dir
       ?(env = Env.initial)
@@ -1050,8 +1259,15 @@ let spawn
       | Some dir -> Spawn.Working_dir.path (Path.to_string dir)
     in
     let landlock = Option.bind sandbox ~f:Sandbox.to_landlock in
+    let { Process_metadata.purpose; _ } = metadata in
+    let nice =
+      match purpose with
+      | Internal_job -> None
+      | Build_job _ -> Config.get actions_nice
+    in
     Spawn.spawn
       ()
+      ~nice
       ~prog:prog_str
       ~argv0:prog_str
       ~args
@@ -1094,19 +1310,11 @@ let spawn
   }
 ;;
 
-let runner_input_of_io (io : Io.input Io.t) =
+let runner_stdio (io : _ Io.t) : Process_runner.stdio option =
   match io.kind with
-  | Null -> Some Process_runner.Input.Null
-  | Terminal _ -> Some Process_runner.Input.Terminal
-  | File { path; _ } -> Some (Process_runner.Input.File path)
-  | External -> None
-;;
-
-let runner_output_of_io (io : Io.output Io.t) =
-  match io.kind with
-  | Null -> Some Process_runner.Output.Null
-  | Terminal _ -> Some Process_runner.Output.Terminal
-  | File { path; perm } -> Some (Process_runner.Output.File { path; perm })
+  | Null -> Some Null
+  | Terminal _ -> Some Terminal
+  | File { path; perm } -> Some (File { path; perm })
   | External -> None
 ;;
 
@@ -1127,13 +1335,13 @@ let runner_request
   then None
   else (
     let same_output = Stdlib.( == ) stdout_to stderr_to in
-    match runner_input_of_io stdin_from, runner_output_of_io stdout_to with
+    match runner_stdio stdin_from, runner_stdio stdout_to with
     | Some stdin_from, Some stdout_to ->
       let stderr_to =
         if same_output
         then Some Process_runner.Stderr.Same_as_stdout
         else (
-          match runner_output_of_io stderr_to with
+          match runner_stdio stderr_to with
           | None -> None
           | Some stderr_to -> Some (Process_runner.Stderr.Output stderr_to))
       in
@@ -1176,24 +1384,19 @@ let exec_locally
     match stdin_from with
     | Null -> Io.null Io.In
     | Terminal -> Io.stdin
-    | File path -> Io.file path Io.In
+    | File { path; _ } -> Io.file path Io.In
   in
-  let stdout =
-    match stdout_to with
+  let output (stdio : Process_runner.stdio) terminal =
+    match stdio with
     | Null -> Io.null Io.Out
-    | Terminal -> Io.stdout
+    | Terminal -> terminal
     | File { path; perm } -> Io.file path Io.Out ~perm
   in
+  let stdout = output stdout_to Io.stdout in
   let stderr =
-    let stderr_to : Process_runner.Stderr.t = stderr_to in
-    let open Process_runner.Stderr in
     match stderr_to with
     | Same_as_stdout -> stdout
-    | Output (out : Process_runner.Output.t) ->
-      (match out with
-       | Null -> Io.null Io.Out
-       | Terminal -> Io.stderr
-       | File { path; perm } -> Io.file path Io.Out ~perm)
+    | Output stdio -> output stdio Io.stderr
   in
   let prepared_outputs =
     { stdout_on_success = Io.output_on_success stdout
@@ -1206,7 +1409,7 @@ let exec_locally
     ; stderr
     }
   in
-  Fiber.finalize
+  Fiber.finalize_now
     (fun () ->
        let t =
          spawn
@@ -1238,12 +1441,11 @@ let exec_locally
        ; times
        ; trace_args = []
        })
-    ~finally:(fun () ->
-      Io.release stdin;
-      Fiber.return ())
+    ~finally:(fun () -> Io.release stdin)
 ;;
 
 let run_internal
+      ~job_slot
       ?dir
       ~(display : Display.t)
       ?(stdout_to = Io.stdout)
@@ -1267,7 +1469,13 @@ let run_internal
   let cancellation =
     Option.map build ~f:(fun { Build.cancellation; _ } -> cancellation)
   in
-  Scheduler.with_job_slot ?cancellation ~job_slots:metadata.job_slots (fun () ->
+  let with_job_slot =
+    match job_slot, cancellation with
+    | None, _ -> Scheduler.with_job_slot ?cancellation ~job_slots:metadata.job_slots
+    | Some slot, Some cancellation -> Scheduler.Job_slot.run slot cancellation
+    | Some _, None -> Code_error.raise "Dynamic action outside a build" []
+  in
+  with_job_slot (fun () ->
     let queued = Time.diff (Time.now ()) start in
     let dir =
       match dir with
@@ -1314,7 +1522,9 @@ let run_internal
     let env = Option.value env ~default:Env.initial in
     let env =
       let { Process_metadata.purpose; _ } = metadata in
-      Dtemp.add_to_env env ~purpose
+      match purpose with
+      | Internal_job -> Dtemp.add_to_env env ~purpose
+      | Build_job _ -> env
     in
     let local () =
       let t =
@@ -1505,31 +1715,29 @@ let run_internal
          `Finished res, times))
 ;;
 
-let run
-      ?dir
+let run_with_job_slot
+      ~job_slot
+      ~dir
       ~display
-      ?stdout_to
-      ?stderr_to
-      ?stdin_from
-      ?env
-      ?metadata
-      ?build
-      ?sandbox
+      ~stdout_to
+      ~stderr_to
+      ~stdin_from
+      ~env
+      ~metadata
       fail_mode
       prog
       args
   =
   let+ run, _ =
     run_internal
-      ?dir
+      ~job_slot:(Some job_slot)
+      ~dir
       ~display
-      ?stdout_to
-      ?stderr_to
-      ?stdin_from
-      ?env
-      ?metadata
-      ?build
-      ?sandbox
+      ~stdout_to
+      ~stderr_to
+      ~stdin_from
+      ~env
+      ~metadata
       fail_mode
       prog
       (Array.Immutable.of_list args)
@@ -1553,6 +1761,7 @@ let run_with_array_args
   =
   let+ run, _ =
     run_internal
+      ~job_slot:None
       ?dir
       ~display
       ?stdout_to
@@ -1567,6 +1776,35 @@ let run_with_array_args
       args
   in
   Failure_mode.map_result fail_mode run ~f:ignore
+;;
+
+let run
+      ?dir
+      ~display
+      ?stdout_to
+      ?stderr_to
+      ?stdin_from
+      ?env
+      ?metadata
+      ?build
+      ?sandbox
+      fail_mode
+      prog
+      args
+  =
+  run_with_array_args
+    ?dir
+    ~display
+    ?stdout_to
+    ?stderr_to
+    ?stdin_from
+    ?env
+    ?metadata
+    ?build
+    ?sandbox
+    fail_mode
+    prog
+    (Array.Immutable.of_list args)
 ;;
 
 let run_with_times
@@ -1584,6 +1822,7 @@ let run_with_times
   =
   let+ code, times =
     run_internal
+      ~job_slot:None
       ?dir
       ~display
       ?stdout_to
@@ -1616,6 +1855,7 @@ let run_capture_gen
   let fn = Temp.create File ~prefix:"dune" ~suffix:"output" in
   let+ run, _ =
     run_internal
+      ~job_slot:None
       ?dir
       ~display
       ~stdout_to:(Io.file fn Io.Out)
@@ -1678,23 +1918,18 @@ let run_capture_line
           | Some dir -> sprintf "cd %s && %s" (Path.to_string dir) prog_display
         in
         let metadata = Option.value metadata ~default:Process_metadata.default in
-        let loc = metadata.Process_metadata.loc in
-        let compound = metadata.Process_metadata.compound in
-        (match l with
-         | [] ->
-           User_error.raise
-             ?loc
-             ~compound
-             [ Pp.textf "Command returned nothing: %s" cmdline ]
-         | _ ->
-           User_error.raise
-             ?loc
-             ~compound
-             [ Pp.textf "command returned too many lines: %s" cmdline
-             ; Pp.vbox
-                 (Pp.concat_map l ~sep:Pp.cut ~f:(fun line ->
-                    Pp.seq (Pp.verbatim "> ") (Pp.verbatim line)))
-             ]))
+        let { Process_metadata.loc; compound; _ } = metadata in
+        let paragraphs =
+          match l with
+          | [] -> [ Pp.textf "Command returned nothing: %s" cmdline ]
+          | _ ->
+            [ Pp.textf "command returned too many lines: %s" cmdline
+            ; Pp.vbox
+                (Pp.concat_map l ~sep:Pp.cut ~f:(fun line ->
+                   Pp.seq (Pp.verbatim "> ") (Pp.verbatim line)))
+            ]
+        in
+        User_error.raise ?loc ~compound paragraphs)
 ;;
 
 let run_inherit_std_in_out =
@@ -1704,6 +1939,7 @@ let run_inherit_std_in_out =
   in
   fun ?dir ?env prog args ->
     run_internal
+      ~job_slot:None
       ?dir
       ?env
       ~display:Display.Quiet

@@ -119,6 +119,7 @@ let
           patdiff
           pp
           ppx_expect
+          ppx_optcomp
           ppx_quick_test
           re
           spawn
@@ -144,7 +145,10 @@ pkgs'.mkShell {
   inherit meta;
   nativeBuildInputs =
     baseInputs
-    ++ pkgs'.lib.optionals stdenv.hostPlatform.isDarwin [ pkgs'.darwin.sigtool ]
+    ++ pkgs'.lib.optionals stdenv.hostPlatform.isDarwin [
+      pkgs'.darwin.DarwinTools
+      pkgs'.darwin.sigtool
+    ]
     ++ [ duneScript ]
     ++ (if hasOcamlOverride then [ pkgs'.ocamlPackages.ocaml ] else [ ]);
   inputsFrom = if hasOcamlOverride then [ ] else [ pkgs'.ocamlPackages.dune_3 ];

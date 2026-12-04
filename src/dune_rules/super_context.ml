@@ -3,7 +3,9 @@ open Memo.O
 
 type t =
   { context : Context.t
-  ; context_env : Env.t Memo.t (** context env with additional variables *)
+  ; context_env : Env.t Memo.t
+    (** context env with additional variables, but doesn't contain the lockdir
+        packages in PATH. Use context_env_by_dir with ~dir. *)
   ; default_env : Env_node.t Memo.Lazy.t
   ; host : t option
   ; root_expander : Expander.t
@@ -87,6 +89,7 @@ let get_impl t dir =
     |> Memo.Lazy.force
   in
   let profile = Context.profile t.context in
+  let visible_packages = expander >>= Expander.visible_packages in
   Env_node.make
     ~dir
     ~config_stanza
@@ -95,6 +98,7 @@ let get_impl t dir =
     ~expander
     ~default_env:t.context_env
     ~default_artifacts:t.artifacts
+    ~visible_packages
 ;;
 
 (* Here we jump through some hoops to construct [t] as well as memoized
@@ -157,16 +161,30 @@ let create ~context ~host_env_tree ~default_env ~root_expander ~artifacts ~conte
 let extend_action_env t ~dir action =
   let open Action_builder.O in
   let+ (action : Action.Full.t) = action
-  and+ env =
+  and+ env, local_bin_dirs =
     Action_builder.of_memo
       (let open Memo.O in
-       t.get_node dir >>= Env_node.external_env)
+       let* node = t.get_node dir in
+       let+ env = Env_node.base_env node
+       and+ local_bin_dirs = Env_node.local_bin_dirs node
+       and+ compiler_bin_paths =
+         Context.host t.context >>| Context.name >>= Pkg_rules.compiler_bin_paths
+       in
+       (* The lock directory compiler, which [Context] adds to [PATH], is
+          the one exception to the removal of build directory entries. *)
+       ( Global.remove_build_dir_from_env env
+         |> Env_path.cons_multi ~dirs:compiler_bin_paths
+       , local_bin_dirs ))
   in
   (* Cons path-like vars from the action's environment (bin-layout PATH,
      package-layout OCAMLPATH/etc.) onto the directory env so that both layout
      and system entries remain visible. Other vars from the action's environment
      overwrite dir env. *)
   let env = Install.Roots.extend_env_concat_path_vars env action.props.env in
+  (* [(env (binaries ...))] is the most specific contributor to [PATH], so it is
+     added last: a binary staged by [(deps (package ...))] must not shadow one
+     the user bound explicitly. *)
+  let env = Env_path.cons_multi env ~dirs:local_bin_dirs in
   Action.Full.add_env env action
 ;;
 
@@ -180,7 +198,7 @@ let extend_action t ~dir action =
   |> Action_builder.map ~f:(fun action ->
     Action.Full.map action ~f:(function
       | Chdir _ as a -> a
-      | a -> Chdir (Path.build (Context.build_dir t.context), a)))
+      | a -> Chdir (Context.build_dir t.context, a)))
 ;;
 
 let make_rule t ?mode ?loc ~dir { Action_builder.With_targets.build; targets } =
@@ -250,6 +268,7 @@ let make_default_env_node
       ~expander
       ~default_env:root_env
       ~default_artifacts:artifacts
+      ~visible_packages:(Memo.return Package.Name.Selection.All)
   in
   make
     ~config_stanza:env_nodes.context
@@ -259,20 +278,21 @@ let make_default_env_node
             make ~inherit_from:None ~config_stanza:env_nodes.workspace |> Memo.return)))
 ;;
 
-let create ~(context : Context.t) ~(host : t option) ~packages ~stanzas =
+let create ~(context : Context.t) ~(host : t option) ~packages =
   let context_name = Context.name context in
   let env =
     Memo.lazy_ ~name:"super-context-environment" (fun () ->
       let* base =
-        let* base = Context.installed_env context in
+        let* base = Context.base_env context in
         match host with
         | None -> Memo.return base
         | Some { context; _ } ->
-          let+ env = Context.installed_env context in
+          let+ env = Context.base_env context in
           (match Env.get env Env_path.var with
            | None -> Env.remove base ~var:Env_path.var
            | Some value -> Env.add base ~var:Env_path.var ~value)
       in
+      let* stanzas = Dune_load.dune_files context_name in
       Site_env.add_packages_env context_name ~base stanzas packages)
     |> Memo.Lazy.force
   in
@@ -330,7 +350,7 @@ let all =
         (Context_name.Map.of_list_map_exn contexts ~f:(fun (c : Context.t) ->
            Context.name c, Memo.Lazy.create ~name:"make_sctx" (fun () -> make_sctx c)))
     and make_sctx (context : Context.t) =
-      let host () =
+      let* host =
         match Context.for_host context with
         | None -> Memo.return None
         | Some h ->
@@ -342,10 +362,7 @@ let all =
           in
           Some sctx
       in
-      let* host, stanzas =
-        Memo.fork_and_join host (fun () -> Dune_load.dune_files (Context.name context))
-      in
-      create ~host ~context ~packages ~stanzas
+      create ~host ~context ~packages
     in
     Lazy.force sctxs
     |> Context_name.Map.to_list
@@ -398,4 +415,16 @@ let () =
 
 let context t = t.context
 let env_node t ~dir = t.get_node dir
-let context_env t = t.context_env
+
+let context_env_by_dir t ~dir =
+  let* node = env_node t ~dir in
+  let* env = Env_node.base_env node in
+  let* local_bin_dirs = Env_node.local_bin_dirs node in
+  let+ lockdir_bin_paths =
+    let* packages = expander t ~dir >>= Expander.visible_packages in
+    let* context = Context.host t.context in
+    Pkg_rules.bin_paths_for_packages ~packages (Context.name context)
+  in
+  Env_path.cons_multi env ~dirs:lockdir_bin_paths
+  |> Env_path.cons_multi ~dirs:local_bin_dirs
+;;

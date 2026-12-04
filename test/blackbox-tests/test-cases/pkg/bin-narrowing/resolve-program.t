@@ -4,8 +4,9 @@ Several stanzas resolve their tool binaries via [Super_context.resolve_program]
 [(cinaps ...)], [(mdx ...)], etc.
 
 [Artifacts.binary]'s default [Context.which] step falls through to
-[Pkg_rules.which], which currently scans every lockdir package's binary index.
-So a binary installed by any locked package is discoverable from any stanza.
+[Pkg_rules.which], which scans the binary index of the lockdir packages visible
+to the directory. So a binary installed by a package listed in the dependencies
+of a stanza's owning package is discoverable from it.
 
   $ make_lockdir
 
@@ -90,17 +91,12 @@ picked up despite no explicit dependency declaration:
 The rules depend on the ocamllex and menhir binaries from the tool_provider
 lockdir package:
 
-  $ dune rules --format=json foo.ml | jq_dune '.[] | ruleDepFilePaths' | censor
-  "_build/_private/default/.pkg/tool_provider.0.0.1-$DIGEST/target/bin/ocamllex"
+  $ dune rules --format=json foo.ml | jq_dune '.[] | ruleDepFilePaths'
+  "_build/_private/default/.pkg/tool_provider/target/bin/ocamllex"
   "_build/default/foo.mll"
-  $ dune rules --format=json bar.ml | jq_dune '.[] | ruleDepFilePaths' | censor
-  "_build/_private/default/.pkg/tool_provider.0.0.1-$DIGEST/target/bin/menhir"
+  $ dune rules --format=json bar.ml | jq_dune '.[] | ruleDepFilePaths'
+  "_build/_private/default/.pkg/tool_provider/target/bin/menhir"
   "_build/default/bar.mly"
-
-The tool_provider bin layout is added to $PATH:
-
-  $ env_added "$(cat _build/default/path-output)" "$PATH" | censor
-  $PWD/_build/_private/default/.pkg/tool_provider.0.0.1-$DIGEST/target/bin
 
 With a package defined in the project, *without a dir field*, the behavior is the
 same.
@@ -121,11 +117,9 @@ same.
   $ grep -c "fake menhir" _build/default/bar.ml
   1
 
-  $ env_added "$(cat _build/default/path-output)" "$PATH" | censor
-  $PWD/_build/_private/default/.pkg/tool_provider.0.0.1-$DIGEST/target/bin
-
 With a package defined in the project, *with a dir field, but no dependencies*,
-the behavior is still the same.
+the tools are not resolved, and [tool_provider]'s bin directory is no longer added
+to $PATH (the package declares no dependencies).
 
   $ make_dune_project 3.24
   $ cat >> dune-project << 'EOF'
@@ -140,15 +134,17 @@ the behavior is still the same.
   $ dune build foo.ml bar.ml path-output 2>/dev/null
 
   $ grep -c "fake ocamllex" _build/default/foo.ml
-  1
+  0
+  [1]
   $ grep -c "fake menhir" _build/default/bar.ml
-  1
+  0
+  [1]
 
-  $ env_added "$(cat _build/default/path-output)" "$PATH" | censor
-  $PWD/_build/_private/default/.pkg/tool_provider.0.0.1-$DIGEST/target/bin
+  $ env_added "$(cat _build/default/path-output)" "$PATH"
+  [1]
 
 With a package defined in the project, *with a dir field, and explicit depends on
-[tool_provider]*, the behavior remains the same.
+[tool_provider]*, the tools are now resolved.
 
   $ make_dune_project 3.24
   $ cat >> dune-project << 'EOF'
@@ -167,6 +163,3 @@ With a package defined in the project, *with a dir field, and explicit depends o
   1
   $ grep -c "fake menhir" _build/default/bar.ml
   1
-
-  $ env_added "$(cat _build/default/path-output)" "$PATH" | censor
-  $PWD/_build/_private/default/.pkg/tool_provider.0.0.1-$DIGEST/target/bin

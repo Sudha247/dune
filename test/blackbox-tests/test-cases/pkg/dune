@@ -13,14 +13,9 @@
  (action
   (run %{bin:bash} -n %{deps})))
 
-;; this file has too many problems. enable this rule once they're fixed
-
-(rule
- (alias runtest)
- (enabled_if %{bin-available:shellcheck})
- (deps helpers.sh)
- (action
-  (run %{bin:shellcheck} -s bash %{deps})))
+(enabled_if
+ (= %{profile} dev)
+ (plugin.shellcheck helpers.sh))
 
 (cram
  (deps %{bin:git})
@@ -29,6 +24,11 @@
 
 (cram
  (applies_to autolock-with-watch-server.t))
+
+(cram
+ (enabled_if
+  (<> "macosx" %{ocaml-config:system}))
+ (applies_to local-source-editor-temp-file-watch.t))
 
 (cram
  (applies_to sites-plugin.t)
@@ -43,12 +43,30 @@
  (deps %{bin:strace}))
 
 (cram
- (applies_to relocatable-compiler-sandbox)
+ (applies_to landlock.t)
+ (enabled_if
+  (= %{system} linux))
+ (deps %{bin:cmp}))
+
+(cram
+ (applies_to relocatable-compiler-sandbox.t)
  (deps %{bin:menhir}))
+
+(cram
+ (applies_to doc-new-with-locked-lib.t)
+ (deps %{bin:odoc}))
 
 (cram
  (deps %{bin:awk} %{bin:cmp})
  (applies_to git-repo.t))
+
+(cram
+ (deps %{bin:cmp})
+ (applies_to build-single-package.t bin-runtime-deps.t))
+
+(cram
+ (deps %{bin:diff})
+ (applies_to dependency-hash.t))
 
 (cram
  (deps ../../utils/fakegit.sh)
@@ -60,7 +78,15 @@
 
 (cram
  (deps %{bin:which})
- (applies_to pkg-deps.t))
+ (applies_to
+  curl-not-installed.t
+  default-exported-env.t
+  different-dune-in-path.t
+  openbsd-tar.t
+  opam-source-conversion.t
+  pkg-deps.t
+  withenv-path.t
+  zip-extract-fail.t))
 
 (cram
  (deps %{bin:cmp} %{bin:ocamlfind})
@@ -73,11 +99,14 @@
   compute-checksums-when-missing.t
   curl-failure-gh16465.t
   e2e.t
+  e2e-autolock.t
   ocamlformat-dev-tool.t
   source-caching.t
+  source-with-directory-symlink.t
   tarball.t
   pin-depends.t
   extra-sources.t
+  fetch-cache.t
   fetch-cache-symlink.t
   broken-symlink-in-dependency.t))
 

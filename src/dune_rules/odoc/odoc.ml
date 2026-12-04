@@ -5,74 +5,6 @@ module Gen_rules = Build_config.Gen_rules
 let ( ++ ) = Path.Build.relative
 let mld_ext = Filename.Extension.of_string_exn ".mld"
 
-module Scope_key : sig
-  val of_string : Context_name.t -> string -> (Lib_name.t * Lib.DB.t) Memo.t
-  val to_string : Lib_name.t -> Dune_project.t -> string
-end = struct
-  let file_key project =
-    let name = Dune_project.name project in
-    let root = Dune_project.root project in
-    let digest =
-      Digest.repr Repr.(pair Dune_project_name.repr Path.Source.repr) (name, root)
-      |> Digest.to_string
-    in
-    String.take digest 12
-  ;;
-
-  let find_project_by_key =
-    let memo =
-      let make_map projects =
-        String.Map.of_list_map_exn projects ~f:(fun project -> file_key project, project)
-        |> Memo.return
-      in
-      let module Input = struct
-        type t = Dune_project.t list
-
-        let equal = List.equal Dune_project.equal
-        let hash = List.hash Dune_project.hash
-        let to_dyn = Dyn.list Dune_project.to_dyn
-      end
-      in
-      Memo.create "project-by-keys" ~input:(module Input) make_map
-    in
-    fun key ->
-      let* projects = Dune_load.projects () in
-      let+ map = Memo.exec memo projects in
-      String.Map.find_exn map key
-  ;;
-
-  let of_string context s =
-    match String.rsplit2 s ~on:'@' with
-    | None ->
-      let+ public_libs = Scope.DB.public_libs context in
-      Lib_name.parse_string_exn (Loc.none, s), public_libs
-    | Some (lib, key) ->
-      let+ scope = find_project_by_key key >>= Scope.DB.find_by_project context in
-      Lib_name.parse_string_exn (Loc.none, lib), Scope.libs scope
-  ;;
-
-  let to_string lib project =
-    let key = file_key project in
-    sprintf "%s@%s" (Lib_name.to_string lib) key
-  ;;
-end
-
-let lib_unique_name lib =
-  let name = Lib.name lib in
-  let info = Lib.info lib in
-  let status = Lib_info.status info in
-  match status with
-  | Installed_private _ | Installed _ -> assert false
-  | Public _ -> Lib_name.to_string name
-  | Private (project, _) -> Scope_key.to_string name project
-;;
-
-let pkg_or_lnu lib =
-  match Lib_info.package (Lib.info lib) with
-  | Some p -> Package.Name.to_string p
-  | None -> lib_unique_name lib
-;;
-
 type target =
   | Lib of Lib.Local.t
   | Pkg of Package.Name.t
@@ -85,12 +17,12 @@ let add_rule sctx =
 module Paths = struct
   let odoc_support_dirname = "odoc.support"
   let root (context : Context.t) = Path.Build.relative (Context.build_dir context) "_doc"
+  let odoc_root ctx = root ctx ++ "_odoc"
+  let pages_odoc_root ctx = root ctx ++ "_odoc_pages"
 
   let odocs ctx = function
-    | Lib lib ->
-      let obj_dir = Lib.Local.obj_dir lib in
-      Obj_dir.odoc_dir obj_dir
-    | Pkg pkg -> root ctx ++ sprintf "_odoc/pkg/%s" (Package.Name.to_string pkg)
+    | Lib lib -> odoc_root ctx ++ Odoc_scope.lib_parent_id lib
+    | Pkg pkg -> pages_odoc_root ctx ++ Odoc_scope.pkg_parent_id pkg
   ;;
 
   let html_root ctx = root ctx ++ "_html"
@@ -102,7 +34,7 @@ module Paths = struct
     ++
     match m with
     | Pkg pkg -> Package.Name.to_string pkg
-    | Lib lib -> pkg_or_lnu (Lib.Local.to_lib lib)
+    | Lib lib -> Odoc_scope.pkg_or_lnu (Lib.Local.to_lib lib)
   ;;
 
   let html ctx m = add_pkg_lnu (html_root ctx) m
@@ -113,6 +45,13 @@ module Paths = struct
   let toplevel_index ctx = html_root ctx ++ "index.html"
   let markdown_index ctx = markdown_root ctx ++ "index.md"
 end
+
+let module_odoc_file ~odoc_dir m =
+  let name =
+    Module_name.Unique.artifact_filename (Module.obj_name m) ~ext:Filename.Extension.odoc
+  in
+  odoc_dir ++ Filename.to_string name
+;;
 
 module Output_format = struct
   type t =
@@ -165,6 +104,15 @@ module Artifact = struct
 
   let make ~target odoc_file = { odoc_file; target }
   let odoc_file t = t.odoc_file
+
+  (* A path under which the [env] stanzas setting the odoc flags of the
+     artifact are looked up. The odoc files of libraries are not in their
+     source directory, so we use the directory of the library instead. *)
+  let flags_for t =
+    match t.target with
+    | Lib lib -> Obj_dir.dir (Lib.Local.obj_dir lib)
+    | Pkg _ -> t.odoc_file
+  ;;
 
   let basename t =
     Path.Build.basename t.odoc_file |> Filename.remove_extension |> Filename.to_string
@@ -359,59 +307,60 @@ let run_odoc sctx ~dir command ~quiet ~flags_for args =
         [ A command; Dyn base_flags; S args ]
 ;;
 
-let module_deps (m : Module.t) ~obj_dir ~(dep_graphs : Dep_graph.Ml_kind.t) =
+let module_deps (m : Module.t) ~odoc_dir ~(dep_graphs : Dep_graph.Ml_kind.t) =
   Action_builder.dyn_paths_unit
     (let open Action_builder.O in
      let+ deps =
-       if Module.has m ~ml_kind:Intf
-       then Dep_graph.deps_of dep_graphs.intf m
-       else
-         (* When a module has no .mli, use the dependencies for the .ml *)
-         Dep_graph.deps_of dep_graphs.impl m
+       let graphs =
+         if Module.has m ~ml_kind:Intf then dep_graphs.intf else dep_graphs.impl
+       in
+       Dep_graph.deps_of graphs m
      in
-     List.map deps ~f:(fun m -> Path.build (Obj_dir.Module.odoc obj_dir m)))
+     List.map deps ~f:(fun m -> Path.build (module_odoc_file ~odoc_dir m)))
 ;;
 
 let compile_module
       sctx
+      ~odoc_dir
       ~obj_dir
       (m : Module.t)
       ~includes:(file_deps, iflags)
       ~dep_graphs
       ~pkg_or_lnu
-      ~mode
+      ~for_
   =
-  let odoc_file = Obj_dir.Module.odoc obj_dir m in
+  let odoc_file = module_odoc_file ~odoc_dir m in
+  let cmti_file =
+    Obj_dir.Module.cmti_file
+      ~cm_kind:
+        (match for_ with
+         | Compilation_mode.Ocaml -> Ocaml Cmi
+         | Melange -> Melange Cmi)
+      obj_dir
+      m
+  in
   let+ () =
     let action_with_targets =
-      let doc_dir = Path.build (Obj_dir.odoc_dir obj_dir) in
+      let doc_dir = Path.build odoc_dir in
       let run_odoc =
         run_odoc
           sctx
           ~dir:doc_dir
           "compile"
           ~quiet:false
-          ~flags_for:(Some odoc_file)
+          ~flags_for:(Some cmti_file)
           [ A "-I"
           ; Path doc_dir
           ; iflags
           ; As [ "--pkg"; pkg_or_lnu ]
           ; A "-o"
           ; Target odoc_file
-          ; Dep
-              (Path.build
-                 (Obj_dir.Module.cmti_file
-                    ~cm_kind:
-                      (match mode with
-                       | Compilation_mode.Ocaml -> Ocaml Cmi
-                       | Melange -> Melange Cmi)
-                    obj_dir
-                    m))
+          ; Dep (Path.build cmti_file)
           ]
       in
       let open Action_builder.With_targets.O in
       Action_builder.with_no_targets file_deps
-      >>> Action_builder.with_no_targets (module_deps m ~obj_dir ~dep_graphs)
+      >>> Action_builder.with_no_targets (module_deps m ~odoc_dir ~dep_graphs)
       >>> run_odoc
     in
     add_rule sctx action_with_targets
@@ -473,7 +422,7 @@ let link_odoc_rules sctx (odoc_file : Artifact.t) ~pkg ~requires =
       ~dir
       "link"
       ~quiet:false
-      ~flags_for:(Some (Artifact.odoc_file odoc_file))
+      ~flags_for:(Some (Artifact.flags_for odoc_file))
       [ odoc_include_flags ctx pkg requires
       ; A "-o"
       ; Target (Artifact.odocl_file ctx odoc_file)
@@ -486,15 +435,20 @@ let link_odoc_rules sctx (odoc_file : Artifact.t) ~pkg ~requires =
      Action_builder.with_no_targets deps >>> run_odoc)
 ;;
 
-let setup_library_odoc_rules cctx (local_lib : Lib.Local.t) =
+let setup_library_odoc_rules sctx (local_lib : Lib.Local.t) =
   (* Using the proper package name doesn't actually work since odoc assumes that
      a package contains only 1 library *)
-  let pkg_or_lnu = pkg_or_lnu (Lib.Local.to_lib local_lib) in
-  let sctx = Compilation_context.super_context cctx in
+  let pkg_or_lnu = Odoc_scope.pkg_or_lnu (Lib.Local.to_lib local_lib) in
   let ctx = Super_context.context sctx in
   let info = Lib.Local.info local_lib in
+  let odoc_dir = Paths.odocs ctx (Lib local_lib) in
+  let for_ =
+    Lib_info.modes info
+    |> Compilation_mode.Set.of_lib_mode_set
+    |> Compilation_mode.Set.for_merlin
+  in
+  let* cctx = Lib_rules.compile_context_of_local_lib sctx local_lib ~for_ in
   let obj_dir = Compilation_context.obj_dir cctx in
-  let modules = Compilation_context.modules cctx in
   let* includes =
     let+ requires = Compilation_context.requires_compile cctx in
     let package = Lib_info.package info in
@@ -503,24 +457,45 @@ let setup_library_odoc_rules cctx (local_lib : Lib.Local.t) =
     in
     Dep.deps ctx package requires, odoc_include_flags
   in
-  modules
+  Compilation_context.modules cctx
   |> Modules.With_vlib.drop_vlib
   |> Modules.fold ~init:[] ~f:(fun m acc ->
     let compiled =
-      let for_ = Compilation_context.for_ cctx in
       compile_module
         sctx
+        ~odoc_dir
+        ~obj_dir
         ~includes
         ~dep_graphs:(Compilation_context.dep_graphs cctx)
-        ~obj_dir
         ~pkg_or_lnu
-        ~mode:for_
+        ~for_
         m
     in
     compiled :: acc)
   |> Memo.all_concurrently
   >>| Path.Set.of_list_map ~f:(fun (_, p) -> Path.build p)
   >>= Dep.setup_deps ctx (Lib local_lib)
+;;
+
+let is_documentation_relevant lib =
+  (* Filter out implementations of virtual modules. *)
+  match Lib.implements lib with
+  | None -> Memo.return true
+  | Some implements ->
+    let+ implements = implements in
+    (match Resolve.peek implements with
+     | Error () -> false
+     | Ok implements ->
+       (match Lib.info implements |> Lib_info.kind with
+        | Parameter -> true
+        | Virtual | Dune_file _ -> false))
+;;
+
+let setup_lib_odoc_rules_in_dir sctx ~dir lib =
+  let ctx = Super_context.context sctx in
+  if Path.Build.equal (Paths.odocs ctx (Lib lib)) dir
+  then setup_library_odoc_rules sctx lib
+  else Memo.return ()
 ;;
 
 let odoc_output_targets sctx odoc_file (out : Output_format.t) ~output_dir =
@@ -761,20 +736,6 @@ let setup_toplevel_index_rule sctx output =
   add_rule sctx (Action_builder.write_file path content)
 ;;
 
-let is_documentation_relevant lib =
-  (* Filter out implementations of virtual modules. *)
-  match Lib.implements lib with
-  | None -> Memo.return true
-  | Some implements ->
-    let+ implements = implements in
-    (match Resolve.peek implements with
-     | Error () -> false
-     | Ok implements ->
-       (match Lib.info implements |> Lib_info.kind with
-        | Parameter -> true
-        | Virtual | Dune_file _ -> false))
-;;
-
 let libs_of_pkg ctx ~pkg =
   let* { Scope.DB.Lib_entry.Set.libraries; _ } =
     Scope.DB.lib_entries_of_package ctx pkg
@@ -872,10 +833,9 @@ let odoc_artefacts sctx target =
     String.Map.to_list_map mlds ~f:(fun _ (path, name) ->
       Mld.create ~path ~name |> Mld.odoc_file ~doc_dir:dir |> Artifact.make ~target)
   | Lib lib ->
-    let info = Lib.Local.info lib in
-    let obj_dir = Lib_info.obj_dir info in
     let+ modules = entry_modules_by_lib sctx lib in
-    List.map modules ~f:(fun m -> Obj_dir.Module.odoc obj_dir m |> Artifact.make ~target)
+    List.map modules ~f:(fun m ->
+      module_odoc_file ~odoc_dir:dir m |> Artifact.make ~target)
 ;;
 
 let setup_lib_odocl_rules_def =
@@ -1135,10 +1095,12 @@ let setup_package_aliases_format sctx (pkg : Package.t) (output : Output_format.
     in
     Rules.Produce.Alias.add_deps alias deps
   | Html | Json ->
-    let* libs =
+    let libs =
       Context.name ctx |> libs_of_pkg ~pkg:name >>| List.map ~f:(fun lib -> Lib lib)
     in
     let deps =
+      let open Action_builder.O in
+      let* libs = Action_builder.of_memo libs in
       Pkg name :: libs
       |> List.map ~f:(Dep.format_alias output ctx)
       |> Dune_engine.Dep.Set.of_list_map ~f:(fun f -> Dune_engine.Dep.alias f)
@@ -1247,10 +1209,18 @@ let setup_private_library_doc_alias sctx ~scope ~dir (l : Library.t) =
         (Local (Library.to_lib_id ~src_dir l))
       >>| Option.value_exn
     in
-    let lib = Lib (Lib.Local.of_lib_exn lib) in
-    Rules.Produce.Alias.add_deps
-      (Alias.make ~dir Alias0.private_doc)
-      (lib |> Dep.format_alias Html ctx |> Dune_engine.Dep.alias |> Action_builder.dep)
+    (match
+       Lib.info lib
+       |> Lib_info.modes
+       |> Compilation_mode.Set.of_lib_mode_set
+       |> Compilation_mode.Set.to_list
+     with
+     | [] -> Memo.return ()
+     | _ :: _ ->
+       let lib = Lib (Lib.Local.of_lib_exn lib) in
+       Rules.Produce.Alias.add_deps
+         (Alias.make ~dir Alias0.private_doc)
+         (lib |> Dep.format_alias Html ctx |> Dune_engine.Dep.alias |> Action_builder.dep))
 ;;
 
 let has_rules ?(directory_targets = Path.Build.Map.empty) m =
@@ -1312,10 +1282,27 @@ let gen_rules sctx ~dir rest =
       let pkg = Package.name pkg in
       let* _mlds, rules = package_mlds sctx ~pkg in
       Rules.produce rules)
-  | [ "_odoc"; "pkg"; pkg ] ->
+  | [ "_odoc_pages"; pkg ] ->
+    with_package pkg ~f:(fun pkg -> setup_package_odoc_rules sctx ~pkg:(Package.name pkg))
+  | [ "_odoc"; name ] ->
+    (* A private library without a package *)
+    has_rules
+      (let ctx = Super_context.context sctx in
+       Odoc_scope.Scope_key.find_private_lib (Context.name ctx) name
+       >>= function
+       | None -> Memo.return ()
+       | Some lib ->
+         (match Lib.Local.of_lib lib with
+          | None -> Memo.return ()
+          | Some lib -> setup_lib_odoc_rules_in_dir sctx ~dir lib))
+  | [ "_odoc"; pkg; _ ] ->
+    (* Libraries of a package *)
     with_package pkg ~f:(fun pkg ->
-      let pkg = Package.name pkg in
-      setup_package_odoc_rules sctx ~pkg)
+      let ctx = Super_context.context sctx in
+      let* { Scope.DB.Lib_entry.Set.libraries; _ } =
+        Scope.DB.lib_entries_of_package (Context.name ctx) (Package.name pkg)
+      in
+      Memo.parallel_iter libraries ~f:(setup_lib_odoc_rules_in_dir sctx ~dir))
   | [ (("_odocls" | "_html") as what); lib_unique_name_or_pkg ] ->
     has_rules
       ((* TODO we can be a better with the error handling in the case where
@@ -1324,7 +1311,7 @@ let gen_rules sctx ~dir rest =
        let* lib =
          let* lib, lib_db =
            let ctx = Super_context.context sctx in
-           Scope_key.of_string (Context.name ctx) lib_unique_name_or_pkg
+           Odoc_scope.Scope_key.of_string (Context.name ctx) lib_unique_name_or_pkg
          in
          Lib.DB.find lib_db lib >>| Option.bind ~f:Lib.Local.of_lib
        in
@@ -1374,5 +1361,5 @@ let gen_rules sctx ~dir rest =
            setup_pkg_rules sctx ~pkg ~for_)
        in
        ())
-  | _ -> Memo.return (Gen_rules.redirect_to_parent Gen_rules.Rules.empty)
+  | _ -> Memo.return (Gen_rules.Redirect_to_parent Gen_rules.Rules.empty)
 ;;

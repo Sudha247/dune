@@ -25,7 +25,7 @@ module Sys_vars = struct
   let poll =
     let vars =
       lazy
-        (let path = Env_path.path (Global.env ()) in
+        (let path = Env_path.path (Global.rule_env ()) in
          Sys_poll.make ~path)
     in
     let sys_poll_memo key =
@@ -94,8 +94,8 @@ module Sys_vars = struct
       |> Memo.List.filter_map ~f:(fun (var, value) ->
         Memo.Lazy.force value
         >>| Option.map ~f:(fun value -> var, Variable_value.string value))
-      >>| List.fold_left ~init:Solver_env.empty ~f:(fun acc (var, value) ->
-        Solver_env.set acc var value))
+      >>| List.fold_left ~init:Solver_env.Variables.empty ~f:(fun acc (var, value) ->
+        Solver_env.Variables.set acc var value))
     |> Memo.Lazy.force
   ;;
 end
@@ -252,7 +252,9 @@ let get_with_path =
          | Some workspace_lock_dir ->
            Solver_stats.Expanded_variable_bindings.validate_against_solver_env
              lock_dir.expanded_solver_variable_bindings
-             (workspace_lock_dir.solver_env |> Option.value ~default:Solver_env.empty));
+             (workspace_lock_dir.solver_env
+              |> Option.value ~default:Solver_env.Variables.empty
+              |> Solver_env.make));
         Ok (path, lock_dir))
     |> Memo.Lazy.force)
   |> Staged.unstage
@@ -266,20 +268,6 @@ let of_dev_tool dev_tool =
   (* Ensure the internal lock dir is built so copy rules run *)
   let* () = Build_system.build_dir (dev_tool_lock_dir dev_tool) in
   Load.load_exn path
-;;
-
-let of_dev_tool_if_lock_dir_exists dev_tool =
-  let path = dev_tool |> dev_tool_external_lock_dir |> Path.external_ in
-  let exists =
-    (* Note we use [Fpath.exists] here rather than [Fs_memo] because a tool's
-       lockdir may be generated part way through a build. *)
-    Fpath.exists (Path.to_string path)
-  in
-  if exists
-  then
-    let+ t = Load.load_exn path in
-    Some t
-  else Memo.return None
 ;;
 
 let lock_dirs_of_workspace (workspace : Workspace.t) =
@@ -319,45 +307,45 @@ let lock_dir_active ctx =
 
 let source_kind (source : Dune_pkg.Source.t) =
   let loc, url = source.url in
+  let error paragraphs = Error (User_error.make ~loc paragraphs) in
   if OpamUrl.is_local url && url.backend = `rsync
   then (
     let path =
       match Path.of_string_allow_outside_workspace url.path with
-      | External e -> Path.Outside_build_dir.External e
-      | In_source_tree s -> Path.Outside_build_dir.In_source_dir s
+      | External e -> Ok (Path.Outside_build_dir.External e)
+      | In_source_tree s -> Ok (Path.Outside_build_dir.In_source_dir s)
       | In_build_dir b ->
-        User_error.raise
-          ~loc
+        error
           [ Pp.textf
               "package source path %s is inside the build directory"
               (Path.Build.to_string_maybe_quoted b)
           ]
     in
-    Fs_memo.path_kind path
-    >>| function
-    | Error (ENOENT, _, _) ->
-      User_error.raise
-        ~loc
-        [ Pp.textf
-            "%s does not exist"
-            (Path.Outside_build_dir.to_string_maybe_quoted path)
-        ]
-    | Error exn ->
-      User_error.raise
-        ~loc
-        [ Pp.textf
-            "unable to read %s"
-            (Path.Outside_build_dir.to_string_maybe_quoted path)
-        ; Unix_error.Detailed.pp exn
-        ]
-    | Ok S_REG -> `Local (`File, path)
-    | Ok S_DIR -> `Local (`Directory, path)
-    | Ok _kind ->
-      User_error.raise
-        ~loc
-        [ Pp.textf
-            "path %s is not a directory or a file"
-            (Path.Outside_build_dir.to_string_maybe_quoted path)
-        ])
-  else Memo.return `Fetch
+    match path with
+    | Error _ as error -> Memo.return error
+    | Ok path ->
+      Fs_memo.path_kind path
+      >>| (function
+       | Error (ENOENT, _, _) ->
+         error
+           [ Pp.textf
+               "%s does not exist"
+               (Path.Outside_build_dir.to_string_maybe_quoted path)
+           ]
+       | Error exn ->
+         error
+           [ Pp.textf
+               "unable to read %s"
+               (Path.Outside_build_dir.to_string_maybe_quoted path)
+           ; Unix_error.Detailed.pp exn
+           ]
+       | Ok S_REG -> Ok (`Local (`File, path))
+       | Ok S_DIR -> Ok (`Local (`Directory, path))
+       | Ok _kind ->
+         error
+           [ Pp.textf
+               "path %s is not a directory or a file"
+               (Path.Outside_build_dir.to_string_maybe_quoted path)
+           ]))
+  else Memo.return (Ok `Fetch)
 ;;

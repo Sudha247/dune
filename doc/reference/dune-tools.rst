@@ -19,8 +19,9 @@ provides a Language Server Protocol implementation for OCaml, and `utop
 <https://github.com/ocaml-community/utop>`_ an improved toplevel (REPL).
 
 Dune can automatically resolve, lock, build, and run these tools using package
-management. Each tool is managed in its own lock directory separate from the
-project.
+management. Each tool has its own lock directory and package build targets.
+Even when a tool selects the same compiler version as the project or another
+tool, it does not reuse their package targets.
 
 Supported Tools
 ---------------
@@ -134,10 +135,10 @@ Flags:
 .. code-block:: console
 
    $ dune tools which ocamlformat
-   _build/.dev-tools.locks/ocamlformat/ocamlformat/target/bin/ocamlformat
+   _build/_private/default/.dev-tool/ocamlformat/ocamlformat/target/bin/ocamlformat
 
-   $ dune tools which merlin --allow-not-installed
-   _build/.dev-tools.locks/merlin/merlin/target/bin/ocamlmerlin
+   $ dune tools which ocamlmerlin --allow-not-installed
+   _build/_private/default/.dev-tool/merlin/merlin/target/bin/ocamlmerlin
 
 ``dune tools env``
 ~~~~~~~~~~~~~~~~~~
@@ -149,6 +150,11 @@ Flags:
 Print a shell command that, when evaluated, adds all dev tool binary
 directories to your ``PATH``. This allows running dev tools directly as
 commands without going through ``dune tools exec``.
+
+When the project has a lock directory, the binary directories of all its
+packages are added as well since they are all considered tools. This command
+does not build anything: binaries of packages that have not been built yet are
+not available.
 
 Flags:
 

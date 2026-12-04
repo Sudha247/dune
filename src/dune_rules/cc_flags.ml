@@ -72,7 +72,7 @@ module Detect = struct
     let name = "detect-cc-vendor"
     let version = 1
     let bimap t f _ = { t with c_compiler = f t.c_compiler }
-    let is_useful_to ~memoize:_ = true
+    let is_useful_to_memoize = true
     let runs_process = true
     let can_run_in_action_runner = true
 
@@ -93,7 +93,7 @@ module Detect = struct
 
     let action { c_compiler; ccomp_type } ~(ectx : Action.context) ~(eenv : Action.env) =
       let header = Temp.create File ~prefix:"dune-cc-vendor" ~suffix:".h" in
-      Fiber.finalize
+      Fiber.finalize_now
         (fun () ->
            Io.write_file_exn header header_file_content;
            Process.run
@@ -108,9 +108,7 @@ module Detect = struct
              ~dir:eenv.working_dir
              ~env:eenv.env
              ?sandbox:ectx.sandbox)
-        ~finally:(fun () ->
-          Temp.destroy File header;
-          Fiber.return ())
+        ~finally:(fun () -> Temp.destroy File header)
     ;;
   end
 
@@ -164,7 +162,7 @@ let cc_vendor_action (ctx : Build_context.t) =
       let+ () = Action_builder.path c_compiler
       and+ env = Action_builder.of_memo (Context.installed_env context) in
       Detect.action { c_compiler; ccomp_type = Ocaml_config.ccomp_type ocaml_config }
-      |> Action.chdir (Path.build ctx.build_dir)
+      |> Action.chdir ctx.build_dir
       |> Action.Full.make
       |> Action.Full.add_env env
   in

@@ -41,6 +41,26 @@ module Dynamic_include = struct
     end)
 end
 
+module Enabled_if = struct
+  type t =
+    { condition : Blang.t
+    ; body : Dune_lang.Ast.t list
+    }
+
+  let decode =
+    let* () = Syntax.since Stanza.syntax (3, 26) in
+    let+ condition = Blang.decode
+    and+ body = repeat raw in
+    { condition; body }
+  ;;
+
+  include Stanza.Make (struct
+      type nonrec t = t
+
+      include Poly
+    end)
+end
+
 let with_redirect decode =
   let+ (x : Library.t) = decode in
   let base =
@@ -64,8 +84,7 @@ let stanzas : Stanza.Parser.t list =
         User_error.raise
           ~loc
           [ Pp.textf
-              "stanza %S may not appear in (include ..) or be generated with OCaml \
-               syntax dune files"
+              "The %S stanza must be visible when Dune scans the source tree."
               stanza
           ] ))
   ; [ "library", with_redirect Library.decode
@@ -85,6 +104,7 @@ let stanzas : Stanza.Parser.t list =
           (let+ x = Copy_files.decode in
            { x with add_line_directive = true }) )
     ; ("include", Include.(decode_stanza decode))
+    ; ("enabled_if", Enabled_if.(decode_stanza decode))
     ; ("documentation", Documentation.(decode_stanza Documentation.decode))
     ; ( "jbuild_version"
       , let+ () = Dune_lang.Syntax.deleted_in Stanza.syntax (1, 0)
@@ -113,7 +133,15 @@ let stanzas : Stanza.Parser.t list =
           (let* () = Dune_lang.Syntax.since Stanza.syntax (3, 14) in
            Include.decode) )
     ; ("generate_sites_module", Generate_sites_module_stanza.(decode_stanza decode))
-    ; ("plugin", Plugin.(decode_stanza Plugin.decode))
+    ; ( "plugin"
+      , let* version = Dune_lang.Syntax.get_exn Stanza.syntax in
+        if Dune_lang.Syntax.Version.Infix.(version >= (3, 26))
+        then Rule_plugin.Definition.(decode_stanza decode)
+        else Plugin.(decode_stanza Plugin.decode) )
+    ; ( "dune_site.plugin"
+      , Plugin.decode_stanza
+          (let* () = Dune_lang.Syntax.since Stanza.syntax (3, 26) in
+           Plugin.decode) )
     ]
   ]
   |> List.concat

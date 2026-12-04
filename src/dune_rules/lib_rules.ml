@@ -117,6 +117,7 @@ let build_lib
          (Ok compiler)
          ~dir:(Path.build (Context.build_dir ctx))
          ~forbid_action_runner:true
+         ~env:(Ocaml_runtime_env.toolchain sctx ~dir Env.empty)
     |> Super_context.add_rule ~dir sctx ~loc:lib.buildable.loc)
 ;;
 
@@ -401,6 +402,7 @@ let build_shared (lib : Library.t) ~native_archives ~sctx ~dir ~flags =
          ~dir:(Path.build (Context.build_dir ctx))
          ~forbid_action_runner:true
          (Ok ocamlopt)
+         ~env:(Ocaml_runtime_env.toolchain sctx ~dir Env.empty)
     |> Super_context.add_rule sctx ~dir ~loc:lib.buildable.loc)
 ;;
 
@@ -555,16 +557,7 @@ let cctx
     ~instances
 ;;
 
-let library_rules
-      (lib : Library.t)
-      ~local_lib
-      ~cctx
-      ~source_modules
-      ~dir_contents
-      ~compile_info
-      ~ctx_dir
-      ~for_merlin
-  =
+let library_rules (lib : Library.t) ~cctx ~source_modules ~dir_contents ~compile_info =
   let modules = Compilation_context.modules cctx in
   let obj_dir = Compilation_context.obj_dir cctx in
   let implements = Compilation_context.implements cctx in
@@ -621,8 +614,6 @@ let library_rules
            ~requires:requires_compile
            ~dir_contents
            ~vlib_stubs_o_files)
-  and+ () = Odoc.setup_private_library_doc_alias sctx ~scope ~dir:ctx_dir lib
-  and+ () = Memo.when_ for_merlin (fun () -> Odoc.setup_library_odoc_rules cctx local_lib)
   and+ () =
     let source_modules =
       Modules.fold_user_written source_modules ~init:[] ~f:(fun m acc -> m :: acc)
@@ -644,8 +635,8 @@ let library_rules
     let flags = Compilation_context.flags cctx in
     let preprocess =
       match for_ with
-      | Ocaml -> lib.buildable.preprocess.config
-      | Melange -> lib.buildable.melange_preprocess.config
+      | Ocaml -> lib.buildable.preprocess
+      | Melange -> lib.buildable.melange_preprocess
     in
     Merlin.make
       ~requires_compile
@@ -653,7 +644,8 @@ let library_rules
       ~stdlib_dir:lib_config.stdlib_dir
       ~flags
       ~modules
-      ~preprocess:(Preprocess.Per_module.without_instrumentation preprocess)
+      ~preprocess:(Preprocess.Per_module.without_instrumentation preprocess.config)
+      ~preprocessor_deps:preprocess.preprocessor_deps
       ~libname:(Some (snd lib.name))
       ~obj_dir
       ~dialects:(Dune_project.dialects (Scope.project scope))
@@ -678,59 +670,71 @@ let resolve_compile_info (lib : Library.t) ~dir ~scope =
   lib_id, local_lib, compile_info
 ;;
 
-let compile_context_data (lib : Library.t) ~dir_contents ~scope ~for_ =
+let compile_context_data lib ~sctx ~dir_contents ~expander ~scope ~for_ =
   let dir = Dir_contents.dir dir_contents in
   let libs = Scope.libs scope in
   let* lib_id, local_lib, compile_info = resolve_compile_info lib ~dir ~scope in
-  let+ source_modules =
+  let* source_modules =
     Dir_contents.ml dir_contents ~for_ >>= Ml_sources.modules ~libs ~for_:(Library lib_id)
   in
-  let parameters = Lib.parameters local_lib in
-  local_lib, compile_info, source_modules, parameters
+  let+ cctx =
+    cctx
+      lib
+      ~sctx
+      ~source_modules
+      ~dir
+      ~scope
+      ~expander
+      ~parameters:(Lib.parameters local_lib)
+      ~compile_info
+      ~lib_info:(Lib.info local_lib)
+      ~for_
+  in
+  local_lib, compile_info, source_modules, cctx
 ;;
 
-let compile_context (lib : Library.t) ~sctx ~dir_contents ~expander ~scope ~for_ =
-  let dir = Dir_contents.dir dir_contents in
-  let* local_lib, compile_info, source_modules, parameters =
-    compile_context_data lib ~dir_contents ~scope ~for_
+let compile_context lib ~sctx ~dir_contents ~expander ~scope ~for_ =
+  let+ _, _, _, cctx =
+    compile_context_data lib ~sctx ~dir_contents ~expander ~scope ~for_
   in
-  let lib_info = Lib.info local_lib in
   cctx
-    lib
-    ~sctx
-    ~source_modules
-    ~dir
-    ~scope
-    ~expander
-    ~parameters
-    ~compile_info
-    ~lib_info
-    ~for_
+;;
+
+let compile_context_of_local_lib sctx (local_lib : Lib.Local.t) ~for_ =
+  let info = Lib.Local.info local_lib in
+  let dir = Lib_info.src_dir info in
+  let lib_id = Lib_id.to_local_exn (Lib_info.lib_id info) in
+  let* dir_contents = Dir_contents.get sctx ~dir in
+  let* lib =
+    Dir_contents.ml dir_contents ~for_ >>| fun ml -> Ml_sources.find_library ml lib_id
+  in
+  match lib with
+  | None ->
+    Code_error.raise
+      "Lib_rules.compile_context_of_local_lib: library stanza not found"
+      [ "lib", Lib.Local.to_dyn local_lib ]
+  | Some lib ->
+    let* expander = Super_context.expander sctx ~dir
+    and* scope = Scope.DB.find_by_dir dir in
+    (* [compile_context] produces the rules of the modules of the library as
+       implicit output. They belong to the directory of the library and are
+       produced again when it is loaded through [rules], so drop them. *)
+    let+ cctx, _rules =
+      Rules.collect (fun () ->
+        compile_context lib ~sctx ~dir_contents ~expander ~scope ~for_)
+    in
+    cctx
 ;;
 
 let rules (lib : Library.t) ~sctx ~dir_contents ~expander ~scope =
   let dir = Dir_contents.dir dir_contents in
   let buildable = lib.buildable in
-  let f ~for_ ~for_merlin =
-    let* local_lib, compile_info, source_modules, parameters =
-      compile_context_data lib ~dir_contents ~scope ~for_
-    in
-    let lib_info = Lib.info local_lib in
-    let* cctx =
-      cctx
-        lib
-        ~sctx
-        ~source_modules
-        ~dir
-        ~scope
-        ~expander
-        ~parameters
-        ~compile_info
-        ~lib_info
-        ~for_
+  let f ~for_ =
+    let* local_lib, compile_info, source_modules, cctx =
+      compile_context_data lib ~sctx ~dir_contents ~expander ~scope ~for_
     in
     let* () =
-      let { Mode.Dict.byte; _ } = Lib_info.archives lib_info in
+      let { Mode.Dict.byte; _ } = Lib_info.archives (Lib.info local_lib) in
       let has_impl = Compilation_context.modules cctx |> Modules.With_vlib.has_impl in
       match for_, byte, has_impl with
       | Ocaml, _ :: _, false ->
@@ -750,17 +754,7 @@ let rules (lib : Library.t) ~sctx ~dir_contents ~expander ~scope =
       | Some _ ->
         Ctypes_rules.gen_rules ~loc:(fst lib.name) ~cctx ~buildable ~sctx ~scope ~dir
     in
-    let+ merlin =
-      library_rules
-        lib
-        ~local_lib:(Lib.Local.of_lib_exn local_lib)
-        ~cctx
-        ~source_modules
-        ~dir_contents
-        ~compile_info
-        ~ctx_dir:dir
-        ~for_merlin
-    in
+    let+ merlin = library_rules lib ~cctx ~source_modules ~dir_contents ~compile_info in
     cctx, merlin
   in
   let+ cctxs =
@@ -785,7 +779,6 @@ let rules (lib : Library.t) ~sctx ~dir_contents ~expander ~scope =
       in
       Compilation_mode.Set.of_lib_mode_set effective_modes
     in
-    let for_merlin = Compilation_mode.Set.for_merlin modes in
     Memo.parallel_map (Compilation_mode.Set.to_list modes) ~f:(fun for_ ->
       let* _, _, compile_info = resolve_compile_info lib ~dir ~scope in
       let* () = Buildable_rules.gen_select_rules sctx compile_info ~dir ~for_ in
@@ -794,9 +787,7 @@ let rules (lib : Library.t) ~sctx ~dir_contents ~expander ~scope =
           (Super_context.context sctx)
           merlin_ident
           ~dir
-          ~f:(fun () ->
-            let for_merlin = Compilation_mode.equal for_ for_merlin in
-            f ~for_ ~for_merlin)
+          ~f:(fun () -> f ~for_)
       in
       for_, Some r)
   in

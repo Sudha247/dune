@@ -104,5 +104,32 @@ Now we finally make the OCaml package for testing through the lock file:
 
 This should display the ocaml from the lock file rather than shadowsystemocaml
 
-  $ DUNE_CONFIG__SYS_OCAML_VERSION=4.14.1 dune build @foo 2>&1 | sanitize_pkg_digest mycaml.0.0.1
-  $TESTCASE_ROOT/_build/_private/default/.pkg/mycaml.0.0.1-DIGEST_HASH/target/bin/ocamlc
+  $ DUNE_CONFIG__SYS_OCAML_VERSION=4.14.1 dune build @foo 2>&1 | censor
+  $PWD/_build/_private/default/.pkg/mycaml/target/bin/ocamlc
+
+A locked compiler package with a .files overlay must not form a dependency cycle
+when a dune file evaluates %{ocaml_version} in a top-level enabled_if stanza.
+
+  $ make_dune_project 3.26
+  $ make_lockpkg_file mycaml marker <<EOF
+  > overlay-present
+  > EOF
+  $ make_lockpkg mycaml <<EOF
+  > (version 0.0.1)
+  > (source (copy $PWD/mycamlsources))
+  > (build
+  >  (system "\| test -f marker
+  >          "\| cat >mycaml.install <<EOF
+  >          "\| bin: [ "ocamlc" ]
+  >          "\| EOF
+  > ))
+  > EOF
+  $ mkdir sub
+  $ cat >sub/dune <<EOF
+  > (enabled_if (= %{ocaml_version} 4.14.1)
+  >  (rule
+  >   (alias bar)
+  >   (action (echo "enabled-ok\n"))))
+  > EOF
+  $ DUNE_CONFIG__SYS_OCAML_VERSION=4.14.1 dune build @sub/bar
+  enabled-ok

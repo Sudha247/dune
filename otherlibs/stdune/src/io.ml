@@ -2,11 +2,7 @@ let close_in = close_in
 let close_out = close_out
 
 let close_both (ic, oc) =
-  match close_out oc with
-  | () -> close_in ic
-  | exception exn ->
-    close_in ic;
-    Exn.reraise exn
+  Exn.try_all [ (fun () -> close_out oc); (fun () -> close_in ic) ]
 ;;
 
 let input_lines =
@@ -65,6 +61,55 @@ let input_zero_separated =
   fun ic -> input_loop ic None []
 ;;
 
+let compare_channels =
+  let buf_len = 8192 in
+  let mutex = Mutex0.create () in
+  let global_bufs = ref None in
+  let rec compare_bytes buf1 buf2 i1 i2 len =
+    if len = 0
+    then Ordering.Eq
+    else (
+      match Char.compare (Bytes.get buf1 i1) (Bytes.get buf2 i2) with
+      | Eq -> compare_bytes buf1 buf2 (i1 + 1) (i2 + 1) (len - 1)
+      | (Lt | Gt) as ord -> ord)
+  in
+  let rec loop buf1 buf2 ic1 ic2 pos1 len1 pos2 len2 =
+    let pos1, len1 = if pos1 = len1 then 0, input ic1 buf1 0 buf_len else pos1, len1 in
+    let pos2, len2 = if pos2 = len2 then 0, input ic2 buf2 0 buf_len else pos2, len2 in
+    match len1 = 0, len2 = 0 with
+    | true, true -> Ordering.Eq
+    | true, false -> Lt
+    | false, true -> Gt
+    | false, false ->
+      if pos1 = 0 && pos2 = 0 && len1 = buf_len && len2 = buf_len
+      then (
+        match Ordering.of_int (Bytes.compare buf1 buf2) with
+        | Eq -> loop buf1 buf2 ic1 ic2 0 0 0 0
+        | (Lt | Gt) as ord -> ord)
+      else (
+        let cmp_len = Int.min (len1 - pos1) (len2 - pos2) in
+        match compare_bytes buf1 buf2 pos1 pos2 cmp_len with
+        | Eq -> loop buf1 buf2 ic1 ic2 (pos1 + cmp_len) len1 (pos2 + cmp_len) len2
+        | (Lt | Gt) as ord -> ord)
+  in
+  fun ic1 ic2 ->
+    if Mutex0.try_lock mutex
+    then
+      Exn.protect
+        ~f:(fun () ->
+          let buf1, buf2 =
+            match !global_bufs with
+            | Some bufs -> bufs
+            | None ->
+              let bufs = Bytes.create buf_len, Bytes.create buf_len in
+              global_bufs := Some bufs;
+              bufs
+          in
+          loop buf1 buf2 ic1 ic2 0 0 0 0)
+        ~finally:(fun () -> Mutex0.unlock mutex)
+    else loop (Bytes.create buf_len) (Bytes.create buf_len) ic1 ic2 0 0 0 0
+;;
+
 let copy_channels =
   let buf_len = 65536 in
   let global_buf = Bytes.create buf_len in
@@ -88,7 +133,7 @@ let copy_channels =
         Exn.reraise exn)
 ;;
 
-let setup_copy ?(chmod = Fun.id) ~src ~dst () =
+let setup_copy ~overwrite ?(chmod = Fun.id) ~src ~dst () =
   let ic = Stdlib.open_in_bin src in
   let oc =
     try
@@ -98,7 +143,8 @@ let setup_copy ?(chmod = Fun.id) ~src ~dst () =
         |> chmod
         |> Permissions.Mode.to_int
       in
-      Stdlib.open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] perm dst
+      let creation = if overwrite then Open_trunc else Open_excl in
+      Stdlib.open_out_gen [ Open_wronly; Open_creat; creation; Open_binary ] perm dst
     with
     | exn ->
       close_in ic;
@@ -111,7 +157,7 @@ module Copyfile = struct
   (* Bindings to mac's fast copy function. It's similar to a hardlink, except
      it does COW when edited. It will also default back to regular copying if
      it fails for w/e reason *)
-  external copyfile : string -> string -> unit = "stdune_copyfile"
+  external copyfile : string -> string -> bool -> unit = "stdune_copyfile"
 
   external sendfile
     :  src:Unix.file_descr
@@ -128,7 +174,7 @@ module Copyfile = struct
   ;;
 
   let sendfile_with_fallback =
-    let setup_copy ?(chmod = Fun.id) ~src ~dst () =
+    let setup_copy ~overwrite ?(chmod = Fun.id) ~src ~dst () =
       match Unix.openfile src [ O_RDONLY; O_CLOEXEC ] 0 with
       | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Error `Src_missing
       | fd_src ->
@@ -152,7 +198,8 @@ module Copyfile = struct
                     |> chmod
                     |> Permissions.Mode.to_int
                   in
-                  Unix.openfile dst [ O_WRONLY; O_CREAT; O_TRUNC; O_CLOEXEC ] dst_perm
+                  let creation = if overwrite then Unix.O_TRUNC else Unix.O_EXCL in
+                  Unix.openfile dst [ O_WRONLY; O_CREAT; creation; O_CLOEXEC ] dst_perm
                 with
                 | fd_dst -> Ok (Fd.unsafe_of_unix_file_descr fd_dst, src_stat.st_size)
                 | exception exn ->
@@ -163,14 +210,14 @@ module Copyfile = struct
               in
               fd_src, fd_dst, src_size))
     in
-    fun ?chmod ~src ~dst () ->
+    fun ~overwrite ?chmod ~src ~dst () ->
       (* All of this exception translation is done for now to maintain the
          same error messages as the other file copying functions.
 
          Eventually, we should stop using exceptions for signalling these
          errors. But that's a bit of a large change since there's a lot of
          exception catching to audit. *)
-      match setup_copy ?chmod ~src ~dst () with
+      match setup_copy ~overwrite ?chmod ~src ~dst () with
       | Error (`Exn exn) -> Exn_with_backtrace.reraise exn
       | Error `Src_is_a_dir -> raise (Sys_error "Is a directory")
       | Error `Dst_is_a_dir ->
@@ -181,8 +228,7 @@ module Copyfile = struct
         raise (Sys_error message)
       | Ok (src, dst, src_size) ->
         let close_fds () =
-          Fd.close src;
-          Fd.close dst
+          Exn.try_all [ (fun () -> Fd.close src); (fun () -> Fd.close dst) ]
         in
         (match
            sendfile
@@ -192,8 +238,7 @@ module Copyfile = struct
          with
          | exception Unix.Unix_error (EINVAL, "sendfile", _) ->
            Exn.protectx
-             ( Unix.in_channel_of_descr (Fd.unsafe_to_unix_file_descr src)
-             , Unix.out_channel_of_descr (Fd.unsafe_to_unix_file_descr dst) )
+             (Fd.to_in_channel src, Fd.to_out_channel dst)
              (* we make sure to close the fd's with the channel api to make
                 sure everything has been flushed *)
              ~f:(fun (ic, oc) -> copy_channels ic oc)
@@ -204,7 +249,7 @@ module Copyfile = struct
            Exn.reraise exn)
   ;;
 
-  let copyfile ?chmod ~src ~dst () =
+  let copyfile ~overwrite ?chmod ~src ~dst () =
     let src_stats =
       match Unix.stat src with
       | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
@@ -213,7 +258,7 @@ module Copyfile = struct
       | { st_kind = S_DIR; _ } -> raise (Sys_error "Is a directory")
       | stats -> stats
     in
-    (try copyfile src dst with
+    (try copyfile src dst overwrite with
      | Unix.Unix_error (Unix.EPERM, "unlink", _) ->
        let message = Printf.sprintf "%s: Is a directory" dst in
        raise (Sys_error message)
@@ -230,9 +275,11 @@ module Copyfile = struct
       |> Unix.chmod dst
   ;;
 
-  let copy_file_portable ?chmod ~src ~dst () =
-    Exn.protectx (setup_copy ?chmod ~src ~dst ()) ~finally:close_both ~f:(fun (ic, oc) ->
-      copy_channels ic oc)
+  let copy_file_portable ~overwrite ?chmod ~src ~dst () =
+    Exn.protectx
+      (setup_copy ~overwrite ?chmod ~src ~dst ())
+      ~finally:close_both
+      ~f:(fun (ic, oc) -> copy_channels ic oc)
   ;;
 
   let copy_file_best =
@@ -244,10 +291,10 @@ module Copyfile = struct
 
   let copy_file_impl = ref `Best
 
-  let copy_file ?chmod ~src ~dst () =
+  let copy_file ~overwrite ?chmod ~src ~dst () =
     match !copy_file_impl with
-    | `Portable -> copy_file_portable ?chmod ~src ~dst ()
-    | `Best -> copy_file_best ?chmod ~src ~dst ()
+    | `Portable -> copy_file_portable ~overwrite ?chmod ~src ~dst ()
+    | `Best -> copy_file_best ~overwrite ?chmod ~src ~dst ()
   ;;
 end
 
@@ -313,6 +360,20 @@ struct
     (match res with
      | Error _ -> ()
      | Ok contents -> Counter.add Metrics.File_read.bytes (String.length contents));
+    Counter.Timer.stop Metrics.File_read.time start;
+    res
+  ;;
+
+  let read_file_if_small fn ~max_size =
+    let start = Counter.Timer.start () in
+    Counter.incr Metrics.File_read.count;
+    let res =
+      try Fs_io.read_file_if_small (Path.to_string fn) ~max_size with
+      | exn -> Error exn
+    in
+    (match res with
+     | Ok (Some contents) -> Counter.add Metrics.File_read.bytes (String.length contents)
+     | Ok None | Error _ -> ());
     Counter.Timer.stop Metrics.File_read.time start;
     res
   ;;
@@ -394,28 +455,30 @@ struct
       loop 0 0)
   ;;
 
-  let compare_text_files fn1 fn2 =
-    let s1 = read_file_and_normalize_eols_exn fn1 in
-    let s2 = read_file_and_normalize_eols_exn fn2 in
-    String.compare s1 s2
+  let compare_files fn1 fn2 =
+    with_file_in ~binary:true fn1 ~f:(fun ic1 ->
+      with_file_in ~binary:true fn2 ~f:(fun ic2 -> compare_channels ic1 ic2))
   ;;
 
-  let compare_files fn1 fn2 =
-    let s1 = read_file_exn fn1 in
-    let s2 = read_file_exn fn2 in
-    String.compare s1 s2
+  let compare_text_files fn1 fn2 =
+    if not Stdlib.Sys.win32
+    then compare_files fn1 fn2
+    else (
+      let s1 = read_file_and_normalize_eols_exn fn1 in
+      let s2 = read_file_and_normalize_eols_exn fn2 in
+      String.compare s1 s2)
   ;;
 
   let setup_copy ?chmod ~src ~dst () =
     let src = Path.to_string src in
     let dst = Path.to_string dst in
-    setup_copy ?chmod ~src ~dst ()
+    setup_copy ~overwrite:true ?chmod ~src ~dst ()
   ;;
 
-  let copy_file ?chmod ~src ~dst () =
+  let copy_file ~overwrite ?chmod ~src ~dst () =
     let src = Path.to_string src in
     let dst = Path.to_string dst in
-    Copyfile.copy_file ?chmod ~src ~dst ()
+    Copyfile.copy_file ~overwrite ?chmod ~src ~dst ()
   ;;
 
   let file_line path n =
@@ -464,9 +527,9 @@ module String_path = struct
   let copy_file = Copyfile.copyfile
 end
 
-let portable_symlink ~src ~dst =
+let portable_symlink ~overwrite ~src ~dst =
   if Stdlib.Sys.win32
-  then copy_file ~src ~dst ()
+  then copy_file ~overwrite ~src ~dst ()
   else (
     let src =
       match Path.parent dst with
@@ -482,18 +545,19 @@ let portable_symlink ~src ~dst =
          | _ -> Path.reach ~from src)
     in
     let dst = Path.to_string dst in
-    match Unix.readlink dst with
-    | target ->
-      if target <> src
-      then (
-        (* @@DRA Win32 remove read-only attribute needed when symlinking
-           enabled *)
-        Unix.unlink dst;
-        Unix.symlink src dst)
-    | exception Unix.Unix_error _ -> Unix.symlink src dst)
+    try Unix.symlink src dst with
+    | Unix.Unix_error (Unix.EEXIST, _, _) as exn when overwrite ->
+      (match Unix.readlink dst with
+       | exception Unix.Unix_error _ -> raise exn
+       | target when target = src -> ()
+       | _ ->
+         (* @@DRA Win32 remove read-only attribute needed when symlinking
+            enabled *)
+         Unix.unlink dst;
+         Unix.symlink src dst))
 ;;
 
-let portable_hardlink ~src ~dst =
+let portable_hardlink ~overwrite ~src ~dst =
   let user_error msg =
     User_error.raise
       [ Pp.textf
@@ -511,7 +575,7 @@ let portable_hardlink ~src ~dst =
     | Error (Unix_error error) -> user_error (Unix_error.Detailed.to_string_hum error)
   in
   try Fpath.link (Path.to_string src) (Path.to_string dst) with
-  | Unix.Unix_error (Unix.EEXIST, _, _) ->
+  | Unix.Unix_error (Unix.EEXIST, _, _) when overwrite ->
     (* CR-someday amokhov: Investigate why we need to occasionally clear the
         destination (we also do this in the symlink case above). Perhaps, the
         list of dependencies may have duplicates? If yes, it may be better to
@@ -527,5 +591,5 @@ let portable_hardlink ~src ~dst =
     (* If we can't make a new hard link because we reached the limit on the
         number of hard links per file, we fall back to copying. We expect
         that this happens very rarely (probably only for empty files). *)
-    copy_file ~src ~dst ()
+    copy_file ~overwrite ~src ~dst ()
 ;;

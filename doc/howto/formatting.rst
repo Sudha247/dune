@@ -69,6 +69,20 @@ As usual with promotion, it's possible to combine these two steps by running
 ``dune build @fmt --auto-promote``. This command can also be shortened to
 ``dune fmt``. See :doc:`../concepts/promotion` for more details.
 
+Formatting Generated Corrections
+--------------------------------
+
+To format generated corrections before comparing or promoting them, use
+``(lang dune 3.26)`` or later and add this to ``dune-project``:
+
+.. code:: dune
+
+   (format_generated_corrections true)
+
+Corrections are unformatted by default. After opting in, Dune still respects
+which languages are enabled for formatting. See
+:ref:`format_generated_corrections <format-generated-corrections>`.
+
 Setting Up Your CI
 ------------------
 

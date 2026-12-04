@@ -18,24 +18,51 @@ Minimal RPC watch shutdown after an RPC build.
   shutdown stop
   accept stop close
 
-RPC build requests are cancelled if their client connection goes away.
+RPC build requests are cancelled if their client connection goes away. Wait
+until the action has installed its TERM handler before disconnecting the client.
+Exercise an unsandboxed action using a language version before user rules
+required sandboxing.
 
-  $ cancelled="$(mktemp -u)"
+  $ make_directory_targets_project 3.22
+  $ markers="$(mktemp -d)"
   $ cat > dune <<EOF
   > (rule
-  >  (target slow)
+  >  (targets slow partial-file (dir partial-dir))
+  >  (deps (sandbox none))
   >  (action
-  >   (bash "trap \"touch '$cancelled'; exit 0\" TERM; while true; do sleep 1; done")))
+  >   (progn
+  >    (write-file slow partial)
+  >    (write-file partial-file partial)
+  >    (bash "mkdir -p partial-dir; echo partial > partial-dir/output;
+  >           trap \"touch '$markers/cancelled'; exit 0\" TERM;
+  >           touch '$markers/ready';
+  >           while true; do sleep 1; done"))))
   > (rule
   >  (target fast)
   >  (action (with-stdout-to fast (echo fast))))
   > EOF
 
   $ start_dune
-  $ "$timeout" 1 dune rpc build --wait slow > cancelled.out 2>&1
-  [124]
-  $ wait_for_file "$cancelled"
+  $ dune rpc build --wait slow > cancelled.out 2>&1 &
+  $ CLIENT=$!
+  $ wait_for_file_with_timeout "$markers/ready"
+  $ kill "$CLIENT"
+  $ wait_for_pid_to_exit_with_timeout "$CLIENT" 200 || (cat cancelled.out; false)
+  $ wait "$CLIENT" || true
+  $ wait_for_file_with_timeout "$markers/cancelled"
   $ build_quiet fast
+
+Cancellation removes partial outputs, while a subsequent successful rule keeps
+its completed output.
+
+  $ dune_cmd exists _build/default/slow
+  false
+  $ dune_cmd exists _build/default/partial-file
+  false
+  $ dune_cmd exists _build/default/partial-dir
+  false
+  $ cat _build/default/fast
+  fast
   $ stop_dune_quiet
 
 Concurrent RPC build requests both complete.
@@ -72,34 +99,48 @@ Concurrent RPC build requests both complete.
 
 Shutdown cancels pending RPC build requests.
 
-  $ cancelled="$(mktemp -u)"
+  $ markers="$(mktemp -d)"
   $ cat > dune <<EOF
   > (rule
   >  (target slow)
   >  (action
-  >   (bash "trap \"touch '$cancelled'; exit 0\" TERM; while true; do sleep 1; done")))
+  >   (bash "trap \"touch '$markers/cancelled'; exit 0\" TERM;
+  >          touch '$markers/ready';
+  >          while true; do sleep 1; done")))
   > EOF
 
   $ start_dune
   $ dune rpc build --wait slow > slow.out 2>&1 &
   $ SLOW=$!
-  $ sleep 0.5
+  $ wait_for_file_with_timeout "$markers/ready"
   $ shutdown_dune_quiet
   $ wait_for_dune_exit_with_timeout
-  $ wait_for_file "$cancelled"
+  $ wait_for_file_with_timeout "$markers/cancelled"
   $ wait_for_pid_to_exit_with_timeout "$SLOW" 200 || (cat slow.out; false)
   $ wait "$SLOW" || true
 
-RPC build failures are reported to the client.
+RPC build failures are reported to the client. Failed unsandboxed actions have
+their partial outputs removed too.
 
   $ cat > dune <<EOF
   > (rule
-  >  (target fail)
-  >  (action (bash "exit 1")))
+  >  (targets fail failed-file (dir failed-dir))
+  >  (deps (sandbox none))
+  >  (action
+  >   (progn
+  >    (write-file fail partial)
+  >    (write-file failed-file partial)
+  >    (bash "mkdir -p failed-dir; echo partial > failed-dir/output; exit 1"))))
   > EOF
 
   $ start_dune
   $ dune rpc build --wait fail
   Failure
   [1]
+  $ dune_cmd exists _build/default/fail
+  false
+  $ dune_cmd exists _build/default/failed-file
+  false
+  $ dune_cmd exists _build/default/failed-dir
+  false
   $ stop_dune_quiet

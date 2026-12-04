@@ -20,13 +20,13 @@ let dialect_and_ml_kind file =
 
 let execute_pp_action ~sctx file pp_file dump_file =
   let open Memo.O in
+  let dir = pp_file |> Path.parent_exn |> Path.as_in_build_dir_exn in
   let* expander =
     let bindings =
       Dune_lang.Pform.Map.singleton
         (Var Input_file)
         [ Dune_lang.Value.Path (Path.build (pp_file |> Path.as_in_build_dir_exn)) ]
     in
-    let dir = pp_file |> Path.parent_exn |> Path.as_in_build_dir_exn in
     Super_context.expander sctx ~dir >>| Dune_rules.Expander.add_bindings ~bindings
   in
   let context = Dune_rules.Expander.context expander in
@@ -58,7 +58,7 @@ let execute_pp_action ~sctx file pp_file dump_file =
       in
       Action_builder.evaluate_and_collect_facts build
     in
-    let+ env = Dune_rules.Super_context.context_env sctx
+    let+ env = Dune_rules.Super_context.context_env_by_dir ~dir sctx
     and+ execution_parameters = Dune_engine.Execution_parameters.default in
     let targets =
       let unvalidated = Targets.File.create dump_file in
@@ -70,20 +70,22 @@ let execute_pp_action ~sctx file pp_file dump_file =
     in
     { Dune_engine.Action_exec.targets = Some targets
     ; root = Path.build build_dir
-    ; context = Some (Dune_engine.Build_context.create ~name:context)
     ; env
     ; rule_loc = Loc.none
     ; execution_parameters
     ; sandbox = None
     ; action
-    ; job_slots = None
+    ; job_slots = 1
     }
   in
   let ok =
     let open Fiber.O in
-    let build_deps deps = Build_system.build_deps deps |> Memo.run in
+    let build_deps deps =
+      let+ (_ : Dep.Facts.t) = Build_system.build_deps deps |> Memo.run in
+      ()
+    in
     let* result = Dune_engine.Action_exec.exec input ~build_deps in
-    Dune_engine.Action_exec.Exec_result.ok_exn result >>| ignore
+    Dune_engine.Action_exec.Exec_result.ok_exn result
   in
   Memo.of_non_reproducible_fiber ok
 ;;
@@ -127,16 +129,16 @@ let find_module ~sctx file =
      | _ -> Some (`Module m))
 ;;
 
-let get_pped_file super_context file =
+let get_pped_file common super_context file =
   let open Memo.O in
   let context = Super_context.context super_context in
-  let in_build_dir file =
-    file |> Path.to_string |> Path.Build.relative (Context.build_dir context)
-  in
   let file_in_build_dir =
     if String.is_empty file
     then User_error.raise [ Pp.textf "No file given." ]
-    else Path.of_string file |> in_build_dir
+    else
+      Path.Build.append_source
+        (Context.build_dir context)
+        (Common.source_path common file)
   in
   let* ml_kind =
     let+ _, ml_kind = dialect_and_ml_kind file in
@@ -170,9 +172,9 @@ let term =
     (* CR-someday Alizter: document this option *)
     Arg.(required & pos 0 (some string) None (Arg.info [] ~docv:"FILE" ~doc:None))
   in
-  Build.describe builder ~context_name (fun _common _setup sctx ->
+  Build.describe builder ~context_name (fun common _setup sctx ->
     let open Memo.O in
-    let* result = get_pped_file sctx file in
+    let* result = get_pped_file common sctx file in
     match result with
     | Error file -> Io.cat file |> Memo.return
     | Ok (pp_file, ml_kind) -> print_pped_file ~sctx file pp_file ~ml_kind)

@@ -11,27 +11,19 @@ module Loaded : sig
     ; by_directory_targets : Rule.t Path.Build.Map.t
     }
 
-  val no_rules_here : rules_here
-
   type build =
     { allowed_subdirs : Path.Unspecified.w Dir_set.t
     ; rules_here : rules_here
     ; aliases : (Loc.t * Rules.Dir_rules.Alias_spec.item) list Alias.Name.Map.t
     }
 
-  (* CR-someday amokhov: Switch to [Filename_set.Source.t] and [Filename_set.External.t]
-     or something similar to avoid handling filename sets unanchored to their directory. *)
   type t =
-    | Source of { filenames : Filename.Array.Set.t }
-    | External of { filenames : Filename.Array.Set.t }
     | Build of build
-    | Build_under_directory_target of { directory_target_ancestor : Path.Build.t }
-
-  val no_rules : allowed_subdirs:Path.Unspecified.w Dir_set.t -> t
+    | Under_directory_target of { directory_target_ancestor : Path.Build.t }
 end
 
-(** Load the rules for this directory. *)
-val load_dir : dir:Path.t -> Loaded.t Memo.t
+(** Load the rules for a build directory. *)
+val load_build_dir : dir:Path.Build.t -> Loaded.t Memo.t
 
 (** Return the rule that has the given file has target, if any *)
 val get_rule : Path.t -> Rule.t option Memo.t
@@ -50,7 +42,7 @@ type is_target =
   | Yes of target_type
   | Under_directory_target_so_cannot_say
 
-val is_target : Path.t -> is_target Memo.t
+val is_target : Path.Build.t -> is_target Memo.t
 
 (** [is_under_directory_target p] returns [true] iff [p] is a descendant of one.
     Returns [true] if [p] is a directory target itself.
@@ -66,7 +58,7 @@ val is_target : Path.t -> is_target Memo.t
 
     Except that it forces less rules to be computed, thus creating less
     opportunities for creating computation cycles. *)
-val is_under_directory_target : Path.t -> bool Memo.t
+val is_under_directory_target : Path.Build.t -> bool Memo.t
 
 type rule_or_source =
   | Source of Digest.t

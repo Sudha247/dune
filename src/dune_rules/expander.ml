@@ -293,7 +293,7 @@ let expand_melange_emit ~source t arg =
 let foreign_flags = Fdecl.create Dyn.opaque
 
 let cc t =
-  let make (language : Foreign_language.t) =
+  let make language =
     let+ cc =
       let* cc = Action_builder.of_memo @@ Fdecl.get foreign_flags ~dir:t.dir in
       Foreign_language.Dict.get cc language
@@ -828,6 +828,45 @@ let expand_pkg_macro ~loc { context; _ } macro_invocation =
   [ Value.Path path ]
 ;;
 
+(* This lives here, not in [Pkg_rules], because [Dune_load] depends on
+   [Context], which depends on [Pkg_rules]. *)
+let package_universe =
+  Memo.create
+    "package-universe"
+    ~input:(module Context_name)
+    (fun context ->
+       let open Memo.O in
+       let+ platform = Lock_dir.Sys_vars.solver_env
+       and+ lock_dir = Lock_dir.get_exn context
+       and+ local_packages =
+         Dune_load.packages ()
+         >>| Package.Name.Map.map ~f:Dune_pkg.Local_package.of_package
+       in
+       Dune_pkg.Package_universe.create_unvalidated ~platform local_packages lock_dir)
+;;
+
+let visible_packages t =
+  let open Memo.O in
+  let context = Context.name t.context in
+  let* lock_dir_active = Pkg_rules.lock_dir_active context in
+  if not lock_dir_active
+  then Memo.return Package.Name.Selection.All
+  else (
+    let src_dir = Path.Build.drop_build_context_exn t.dir in
+    match Dune_project.exclusive_package t.project ~dir:src_dir with
+    | None -> Memo.return Package.Name.Selection.All
+    | Some pkg_id ->
+      let name = Package.Id.name pkg_id in
+      let+ selected =
+        let+ universe = Memo.exec package_universe context in
+        Dune_pkg.Package_universe.selected_dependencies_of_local_package
+          universe
+          name
+          ~with_test:true
+      in
+      Package.Name.Selection.Only (Package.Name.Set.of_list (name :: selected)))
+;;
+
 let expand_pform_macro
       (context : Context.t)
       ~dir
@@ -961,23 +1000,20 @@ let expand_pform_gen ~(context : Context.t) ~bindings ~dir ~source (pform : Pfor
 
 (* Make sure to delay exceptions *)
 let expand_pform_gen ~context ~bindings ~dir ~source pform =
+  let delay_error exn : _ Deps.t =
+    let open Memo.O in
+    Without
+      (let+ () = Memo.return () in
+       reraise exn)
+  in
   match expand_pform_gen ~context ~bindings ~source ~dir pform with
-  | exception (User_error.E _ as exn) ->
-    Direct
-      (Without
-         (let open Memo.O in
-          let+ () = Memo.return () in
-          reraise exn))
+  | exception (User_error.E _ as exn) -> Direct (delay_error exn)
   | Direct _ as x -> x
   | Need_full_expander f ->
     Need_full_expander
       (fun t ->
         try f t with
-        | User_error.E _ as exn ->
-          Without
-            (let open Memo.O in
-             let+ () = Memo.return () in
-             reraise exn))
+        | User_error.E _ as exn -> delay_error exn)
 ;;
 
 let describe_source ~source =
@@ -1132,11 +1168,10 @@ let expand_ordered_set_lang =
 ;;
 
 let expand_and_eval_set t set ~standard =
+  let* set = expand_ordered_set_lang t set in
   let+ standard =
-    if Ordered_set_lang.Unexpanded.has_standard set
-    then standard
-    else Action_builder.return []
-  and+ set = expand_ordered_set_lang t set in
+    if Ordered_set_lang.has_standard set then standard else Action_builder.return []
+  in
   Ordered_set_lang.eval set ~standard ~eq:String.equal ~parse:(fun ~loc:_ s -> s)
 ;;
 

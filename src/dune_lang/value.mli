@@ -4,6 +4,7 @@ type t =
   | String of string
   | Dir of Path.t
   | Path of Path.t
+  | Jobs of int
 
 val compare : t -> t -> Ordering.t
 val equal : t -> t -> bool
@@ -30,6 +31,11 @@ module L : sig
         List.compare ~compare:String.compare (to_string ~dir a) (to_string ~dir b)
       ]} *)
   val compare_vals : dir:Path.t -> t list -> t list -> Ordering.t
+
+  (** Compare each expanded value using opam's version ordering. Raises a user
+      error at the operand's location for a value that isn't a valid opam
+      version. *)
+  val compare_versions : dir:Path.t -> Loc.t * t list -> Loc.t * t list -> Ordering.t
 
   val to_dyn : t list -> Dyn.t
   val paths : Path.t list -> t list

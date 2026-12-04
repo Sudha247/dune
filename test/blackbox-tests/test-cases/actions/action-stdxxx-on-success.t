@@ -215,11 +215,10 @@ better if we stop at the end of the whole action.
   1
   [1]
 
-With builtin actions
---------------------
+With builtin echo
+-----------------
 
-We currently never swallow the output of builtin actions such as
-`echo`, which is odd:
+`swallow` suppresses output from `echo`:
 
   $ cat > dune <<EOF
   > (rule
@@ -228,4 +227,61 @@ We currently never swallow the output of builtin actions such as
   > EOF
 
   $ dune build --action-stdout-on-success=swallow
-  Hello, world!
+
+`must-be-empty` rejects nonempty output from `echo`:
+
+  $ cat > dune <<'EOF'
+  > (rule
+  >  (target result)
+  >  (action (progn (echo "unexpected output\n") (write-file result done))))
+  > EOF
+
+  $ dune build --action-stdout-on-success=must-be-empty result > log 2>&1
+  [1]
+  $ grep -A 1 '^Error:' log
+  Error: Action produced unexpected output on stdout.
+  unexpected output
+  $ test ! -e _build/default/result
+
+Explicitly redirected output is not subject to the terminal's stdout policy.
+
+  $ echo '(rule (with-outputs-to result (echo "redirected\n")))' > dune
+  $ dune build --action-stdout-on-success=must-be-empty result
+  $ cat _build/default/result
+  redirected
+
+With builtin cat
+----------------
+
+  $ printf 'from cat\n' > input
+  $ echo '(rule (alias default) (action (cat input)))' > dune
+
+`swallow` suppresses output from `cat`; `must-be-empty` rejects it.
+
+  $ dune build --action-stdout-on-success=swallow
+  $ dune build --action-stdout-on-success=must-be-empty > log 2>&1
+  [1]
+  $ grep -A 1 '^Error:' log
+  Error: Action produced unexpected output on stdout.
+  from cat
+
+Explicit redirection still writes the output to its target.
+
+  $ echo '(rule (with-stdout-to result (cat input)))' > dune
+  $ dune build --action-stdout-on-success=must-be-empty result
+  $ cmp input _build/default/result
+
+If a later input cannot be read, keep the output from the earlier input.
+
+  $ echo '(lang dune 3.4)' > dune-project
+  $ touch removed
+  $ cat > dune <<'EOF'
+  > (rule
+  >  (alias default)
+  >  (action (progn (system "rm removed") (cat input removed))))
+  > EOF
+  $ dune build --sandbox=copy --action-stdout-on-success=swallow > log 2>&1
+  [1]
+  $ grep -x 'from cat' log
+  from cat
+  $ grep -q 'removed:' log

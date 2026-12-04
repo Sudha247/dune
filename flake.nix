@@ -1,9 +1,5 @@
 {
   inputs = {
-    melange = {
-      url = "github:melange-re/melange/v7-55";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     nixpkgs.url = "github:nix-ocaml/nix-overlays";
     ocaml-trunk = {
       url = "github:ocaml/ocaml/trunk";
@@ -23,7 +19,6 @@
   outputs =
     {
       self,
-      melange,
       nixpkgs,
       ocaml-trunk,
       revdeps-dune,
@@ -41,12 +36,6 @@
                     ocaml = osuper.ocaml.override {
                       flambdaSupport = false;
                       framePointerSupport = true;
-                    };
-                    utop = osuper.utop.overrideAttrs {
-                      dontGzipMan = true;
-                    };
-                    lambda-term = osuper.lambda-term.overrideAttrs {
-                      dontGzipMan = true;
                     };
                     odoc-parser = osuper.odoc-parser.overrideAttrs (old: {
                       doCheck = false;
@@ -77,7 +66,6 @@
                   ocamlPackages_5_5 = self.ocamlPackages;
                 };
               })
-              melange.overlays.default
             ];
           in
           f pkgs
@@ -173,6 +161,8 @@
           INSIDE_NIX = "true";
           ocamlformat =
             let
+              inherit (pkgs.stdenv.hostPlatform) system;
+              inherit (nixpkgs.legacyPackages.${system}) ocamlPackages;
               lists = pkgs.lib.lists;
               strings = pkgs.lib.strings;
               ocamlformat_config = strings.splitString "\n" (builtins.readFile ./.ocamlformat);
@@ -182,9 +172,7 @@
               version_string = strings.removePrefix prefix version_line;
               ocamlformat_attr = builtins.replaceStrings [ "." ] [ "_" ] version_string;
             in
-            builtins.getAttr (
-              "ocamlformat_" + ocamlformat_attr
-            ) nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
+            ocamlPackages."ocamlformat_${ocamlformat_attr}";
           testBuildInputs =
             with pkgs;
             [
@@ -260,6 +248,7 @@
               # Some additional dependencies are needed because formatting
               # promoted files in boot/ requires building them first
               ppx_expect
+              ppx_optcomp
               re
               spawn
               uutf

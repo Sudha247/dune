@@ -25,7 +25,7 @@ val solve
   :  Workspace.t
   -> local_packages:Dune_pkg.Local_package.t Package_name.Map.t
   -> project_pins:Dune_pkg.Pin.DB.t
-  -> solver_env_from_current_system:Dune_pkg.Solver_env.t option
+  -> solver_env_from_current_system:Dune_pkg.Solver_env.Variables.t option
   -> version_preference:Dune_pkg.Version_preference.t option
   -> lock_dirs:lock_dir_request list
   -> print_perf_stats:bool

@@ -89,6 +89,22 @@ EOF
 EOF
 }
 
+setup_shared_cache_history_project() {
+  make_dune_project 2.1 || return
+  local version
+  for version in v1 v2; do
+    cat >"dune-$version" <<-EOF || return
+	(rule
+	 (targets t1)
+	 (action (bash "echo running; echo $version > t1")))
+	(rule
+	 (deps t1)
+	 (targets t2)
+	 (action (bash "echo running; cat t1 t1 > t2")))
+	EOF
+  done
+}
+
 init_oxcaml_project() {
   cat > "dune-project" <<- EOF
 	(lang dune 3.20)
@@ -267,6 +283,34 @@ make_mypkg_stubs_project() {
 	#include <caml/mlvalues.h>
 	CAMLprim value mypkg_stub(value unit) { return Val_unit; }
 	EOF
+}
+
+write_stublibs_ab_producer() {
+  (cd producer && make_dune_project_with_package 3.13 pkg) || return
+  local lib
+  for lib in a b; do
+    cat <<-EOF
+	(library
+	 (name $lib)
+	 (public_name pkg.$lib)
+	 (modules $lib)
+	 (foreign_stubs (language c) (names ${lib}_stubs)))
+	EOF
+  done >producer/dune
+}
+
+write_stublibs_primitive() {
+  local file="$1" primitive="$2" result="$3"
+  cat >"$file" <<-EOF
+	#include <caml/mlvalues.h>
+	CAMLprim value $primitive(value unit) { return Val_int($result); }
+	EOF
+}
+
+install_stublibs_producer() {
+  dune build --root producer @install &&
+    dune install --root producer --prefix "$PWD/prefix" 2>/dev/null &&
+    export OCAMLPATH="$PWD/prefix/lib"
 }
 
 make_install_include_project() {
@@ -718,6 +762,32 @@ make_and_enter_private_only_packages_project() {
 	EOF
 }
 
+make_cross_lib_open_fixture() {
+  local prelude_source="$1" type_name="$2" open_flags="$3"
+
+  make_dune_project 3.24
+  mkdir prelude middle consumer
+  echo '(library (name prelude))' >prelude/dune
+  printf 'type %s = Red | Green | Blue\n' "$type_name" \
+    >"prelude/$prelude_source"
+  cat >middle/dune <<-EOF
+	(library
+	 (name middle)
+	 (libraries prelude)
+	 (flags (:standard $open_flags)))
+	EOF
+  printf 'val pick : unit -> %s\n' "$type_name" >middle/middle.mli
+  echo 'let pick () = Green' >middle/middle.ml
+  cat >consumer/dune <<-'EOF'
+	(executable (name consumer) (libraries middle prelude))
+	EOF
+  cat >consumer/consumer.ml <<-'EOF'
+	let () = match Middle.pick () with
+	  | Green -> print_endline "g"
+	  | Red | Blue -> print_endline "nb"
+	EOF
+}
+
 write_simple_inline_tests_backend() {
   cat >dune <<-'EOF'
 	(library
@@ -1113,6 +1183,43 @@ write_target_promotion_rules() {
 	EOF
 }
 
+write_site_test_reader() {
+  cat > site_reader.ml <<-'EOF'
+	let print dirs name =
+	  let paths = List.map (fun dir -> Filename.concat dir name) dirs in
+	  match List.find_opt Sys.file_exists paths with
+	  | None ->
+	    Printf.printf "%s: missing\n" name;
+	    false
+	  | Some path ->
+	    let contents = In_channel.with_open_text path input_line in
+	    Printf.printf "%s: %s\n" name contents;
+	    true
+	EOF
+}
+
+write_package_site_test_project() {
+  unset DUNE_DIR_LOCATIONS
+  cat > dune-project <<-'EOF'
+	(lang dune 3.1)
+	(using dune_site 0.1)
+	(package (name foo) (sites (share data)))
+	EOF
+  cat > dune <<-'EOF'
+	(executable (public_name main) (package foo) (libraries dune-site))
+	(generate_sites_module (module sites) (sites foo))
+	(install (package foo) (section (site (foo data))) (files foo.txt))
+	EOF
+  write_site_test_reader
+  cat > main.ml <<-'EOF'
+	let () =
+	  let names = List.tl (Array.to_list Sys.argv) in
+	  let found = List.map (Site_reader.print Sites.Sites.data) names in
+	  if List.mem false found then exit 1
+	EOF
+  echo foo > foo.txt
+}
+
 write_sites_plugin_app_dune() {
   local version="$1"
   local executable_package="${2:-}"
@@ -1411,7 +1518,7 @@ start_dune () {
 timeout="$(command -v timeout || echo gtimeout)"
 
 with_timeout () {
-    $timeout 2 "$@"
+    $timeout 10 "$@"
     exit_code=$?
     if [ "$exit_code" = 124 ]
     then
@@ -1424,7 +1531,7 @@ with_timeout () {
 
 with_timeout_quiet () {
     output=$(mktemp)
-    $timeout 2 "$@" >"$output" 2>&1
+    $timeout 10 "$@" >"$output" 2>&1
     exit_code=$?
     if [ "$exit_code" = 124 ]
     then
@@ -1474,12 +1581,16 @@ wait_for_pid_to_exit_with_timeout () {
     done
 }
 
-wait_for_line_with_timeout () {
-    output="$1"
-    line="$2"
-    iterations="$3"
-    while ! grep -qx "$line" "$output" 2>/dev/null
+wait_for_line_count_with_timeout () {
+    local output="$1" line="$2" count="$3" iterations="$4"
+    local matches
+    while true
     do
+        matches=$(grep -cx "$line" "$output" 2>/dev/null || true)
+        if [ "${matches:-0}" -ge "$count" ]
+        then
+            return 0
+        fi
         if [ "$iterations" = 0 ]
         then
             return 124
@@ -1487,6 +1598,10 @@ wait_for_line_with_timeout () {
         iterations=$((iterations - 1))
         sleep 0.01
     done
+}
+
+wait_for_line_with_timeout () {
+    wait_for_line_count_with_timeout "$1" "$2" 1 "$3"
 }
 
 wait_for_success_with_timeout () {
@@ -1526,6 +1641,7 @@ make_fs_memo_project () {
 fs_memo_test () {
     local action="$1"
     local before between after
+    local completed='.*, waiting for filesystem changes...'
 
     echo "------------------------------------------"
     before=$(cat _build/default/result 2>/dev/null)
@@ -1533,9 +1649,12 @@ fs_memo_test () {
     # shellcheck disable=SC2119
     start_dune
     build . | grep -v Success
+    # RPC completion can precede post-build cleanup and the watch-mode summary.
+    wait_for_line_count_with_timeout .#dune-output "$completed" 1 200 || return
     between=$(cat _build/default/result)
     bash -c "$action"
     build . | grep -v Success
+    wait_for_line_count_with_timeout .#dune-output "$completed" 2 200 || return
     stop_dune >> .#tmp
     after=$(cat _build/default/result)
     cat .#tmp
@@ -1649,6 +1768,10 @@ wait_for_file () {
     do
         sleep 0.01
     done
+}
+
+wait_for_file_with_timeout () {
+    with_timeout_quiet dune_cmd wait-for-file-to-appear "$1"
 }
 
 file_status() {

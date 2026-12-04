@@ -313,7 +313,7 @@ let module_files ~root_dir ~dialects ~dir ~files ~for_ ~group_interface_rename =
   in
   let parse_one_set =
     let exception Duplicate of (Module_name.Unchecked.t * Module.File.t * Module.File.t)
-      in
+    in
     fun (files : (Module_name.Unchecked.t * (Module.File.t * bool)) list) ->
       let ret =
         try
@@ -495,6 +495,12 @@ let modules_and_obj_dir t ~libs ~for_ =
 ;;
 
 let modules t ~libs ~for_ = modules_and_obj_dir t ~libs ~for_ >>| fst
+
+let find_library t lib_id =
+  match Lib_id.Local.Map.find t.modules.libraries lib_id with
+  | Some (Origin.Library lib, _, _) -> Some lib
+  | Some _ | None -> None
+;;
 
 let virtual_modules ~lookup_vlib ~libs ~for_ ~version vlib =
   let+ modules =
@@ -1317,7 +1323,14 @@ let modules_of_stanzas =
           Memo.List.fold_left stanzas ~init:modules ~f:(fun modules stanza ->
             let enabled_if, libraries =
               match Stanza.repr stanza with
-              | Library.T lib -> lib.enabled_if, lib.buildable.libraries
+              | Library.T lib ->
+                let { Buildable.libraries; melange_libraries; _ } = lib.buildable in
+                let libraries =
+                  match for_, melange_libraries with
+                  | Melange, Some libraries -> libraries
+                  | Melange, None | Ocaml, _ -> libraries
+                in
+                lib.enabled_if, libraries
               | Executables.T exes -> exes.enabled_if, exes.buildable.libraries
               | Tests.T tests -> tests.exes.enabled_if, tests.exes.buildable.libraries
               | Melange_stanzas.Emit.T mel -> mel.enabled_if, mel.libraries

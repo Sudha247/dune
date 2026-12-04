@@ -41,20 +41,16 @@ module Target_dir = struct
       then (
         match Path.Local.split_first_component sub with
         | None -> Anonymous_action Root
-        | Some (ctx, fn) ->
-          let ctx = Context_name.of_string (Filename.to_string ctx) in
-          Anonymous_action (With_context (ctx, Path.Source.of_local fn)))
+        | Some (ctx, sub) ->
+          (match Context_name.of_string_opt (Filename.to_string ctx) with
+           | None -> Invalid fn
+           | Some ctx -> Anonymous_action (With_context (ctx, Path.Source.of_local sub))))
       else (
         match Context_name.of_string_opt (Filename.to_string name) with
         | None -> Invalid fn
         | Some ctx -> Regular (With_context (ctx, Path.Source.of_local sub)))
   ;;
 end
-
-type 'build path_kind =
-  | Source of Path.Source.t
-  | External of Path.External.t
-  | Build of 'build
 
 let is_digest s = String.length s = 32
 
@@ -88,13 +84,6 @@ let describe_target fn =
   | Regular (ctx, fn) ->
     sprintf "%s%s" (Path.Source.to_string_maybe_quoted fn) (ctx_suffix ctx)
   | Other fn -> Path.Build.to_string_maybe_quoted fn
-;;
-
-let analyse_dir (fn : Path.t) =
-  match fn with
-  | In_source_tree src -> Source src
-  | External e -> External e
-  | In_build_dir build -> Build (Target_dir.of_target build)
 ;;
 
 type t = Path.t

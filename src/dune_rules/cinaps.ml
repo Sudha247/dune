@@ -38,7 +38,7 @@ let decode =
   fields
     (let+ loc = loc
      and+ files = field "files" Predicate_lang.Glob.decode ~default:Predicate_lang.true_
-     and+ preprocess, preprocessor_deps = Preprocess.preprocess_fields
+     and+ preprocess, preprocessor_deps = Preprocess.preprocess_fields ~for_:Ocaml
      and+ libraries =
        field "libraries" (Lib_dep.L.decode ~allow_re_export:false) ~default:[]
      and+ runtime_deps =
@@ -56,7 +56,7 @@ let decode =
      { loc
      ; files
      ; libraries
-     ; preprocess
+     ; preprocess = Option.value_exn preprocess
      ; preprocessor_deps
      ; runtime_deps
      ; cinaps_version
@@ -194,6 +194,7 @@ let gen_rules sctx t ~dir ~scope =
         let* preprocess =
           Pp_spec_rules.make
             sctx
+            ~for_
             ~dir
             ~expander
             ~lint:(Preprocess.Per_module.no_preprocessing ())
@@ -257,23 +258,28 @@ let gen_rules sctx t ~dir ~scope =
         in
         Dep_conf_eval.unnamed sandbox ~expander t.runtime_deps
       in
+      let checks =
+        List.map cinapsed_files ~f:(fun source ->
+          let target =
+            Path.Build.extend_basename source ~suffix:Filename.cinaps_corrected
+          in
+          let source = Path.build source in
+          let diff = Action.diff ~optional:true source target in
+          Format_generated.format_diff sctx ~dir ~source ~target ~diff)
+        |> Action_builder.all
+      in
       let+ () =
         cinaps_exe :: List.rev_map cinapsed_files ~f:Path.build
         |> Dep.Set.of_files
         |> Action_builder.deps
-      and+ env in
-      Action.Full.make ~sandbox
-      @@ Action.chdir
-           (Path.build dir)
-           (Action.progn
-              [ Action.run (Ok cinaps_exe) [ "-diff-cmd"; "-" ]
-              ; Action.concurrent
-                @@ List.map cinapsed_files ~f:(fun fn ->
-                  Action.diff
-                    ~optional:true
-                    (Path.build fn)
-                    (Path.Build.extend_basename fn ~suffix:Filename.cinaps_corrected))
-              ])
+      and+ env
+      and+ checks in
+      Action.Full.progn
+        [ Action.Full.make (Action.run (Ok cinaps_exe) [ "-diff-cmd"; "-" ])
+        ; Action.Full.concurrent checks
+        ]
+      |> Action.Full.map ~f:(Action.chdir dir)
+      |> Action.Full.add_sandbox sandbox
       |> Action.Full.add_env env
     in
     Super_context.add_alias_action sctx ~dir ~loc [ cinaps_alias ] action

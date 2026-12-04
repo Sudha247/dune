@@ -64,7 +64,7 @@ let action
       |> Path.build
       |> Action_builder.path
   in
-  Action.chdir (Path.build dir) action
+  Action.chdir dir action
 ;;
 
 module Backend = struct
@@ -437,7 +437,7 @@ include Sub_system.Register_end_point (struct
            let promotion_targets =
              List.concat_map source_modules ~f:Module.sources_without_pp
            in
-           let+ actions =
+           let* actions =
              let action_for_partition partition =
                flags ~info ~expander ~backends ~lib_name ~partition |> test_action mode
              in
@@ -447,26 +447,31 @@ include Sub_system.Register_end_point (struct
                list_partitions mode partitions_flags
                >>= Action_builder.List.map ~f:(fun partition ->
                  action_for_partition (Some partition))
-           and+ () =
+           and* () =
              List.concat_map source_modules ~f:(fun module_ ->
                Module.ml_source module_ |> Module.sources)
              |> Action_builder.paths
-           and+ () = Action_builder.paths promotion_targets
-           and+ env in
+           and* () = Action_builder.paths promotion_targets
+           and* env in
            match actions with
-           | [] -> Action.Full.empty
+           | [] -> Action_builder.return Action.Full.empty
            | _ :: _ ->
-             let run_tests = Action.concurrent actions in
-             let diffs =
-               List.map promotion_targets ~f:(fun fn ->
-                 Path.as_in_build_dir_exn fn
-                 |> Path.Build.extend_basename ~suffix:Filename.corrected
-                 |> Action.diff ~optional:true fn)
-               |> Action.concurrent
+             let+ diffs =
+               List.map promotion_targets ~f:(fun source ->
+                 let target =
+                   Path.as_in_build_dir_exn source
+                   |> Path.Build.extend_basename ~suffix:Filename.corrected
+                 in
+                 let diff = Action.diff ~optional:true source target in
+                 Format_generated.format_diff sctx ~dir ~source ~target ~diff)
+               |> Action_builder.all
              in
-             Action.progn [ run_tests; diffs ]
-             |> Action.Full.make ~sandbox
-             |> Action.Full.add_env env))
+             let run_tests =
+               Action.concurrent actions
+               |> Action.Full.make ~sandbox
+               |> Action.Full.add_env env
+             in
+             Action.Full.progn [ run_tests; Action.Full.concurrent diffs ]))
     ;;
 
     let gen_rules

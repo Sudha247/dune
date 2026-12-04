@@ -44,7 +44,8 @@ let check_filename =
   fun ~kind ~error_loc ~dir -> function
     | Value.String ("." | "..") ->
       User_error.raise ~loc:error_loc [ Pp.text "'.' and '..' are not valid targets" ]
-    | String s ->
+    | (String _ | Jobs _) as value ->
+      let s = Value.to_string value ~dir:(Path.build dir) in
       if Filename.dirname s <> Filename.current_dir_name
       then not_in_dir ~kind ~error_loc s;
       Path.Build.relative ~error_loc dir s
@@ -77,22 +78,45 @@ let interpret_and_add_locks ~expander locks action =
   | locks -> Action_builder.map action ~f:(Action.Full.add_locks locks)
 ;;
 
-let interpret_and_add_job_slots ~expander job_slots action =
+let interpret_and_add_job_slots sctx ~expander job_slots action =
   match job_slots with
   | None -> action
-  | Some (loc, job_slots) ->
-    let open Action_builder.O in
-    let+ { Action.Full.action = job_slots; _ } =
-      Action_unexpanded.expand_no_targets
-        job_slots
-        Sandbox_config.no_special_requirements
-        ~loc
-        ~chdir:(Expander.dir expander)
-        ~deps:Bindings.empty
-        ~expander
-        ~what:"job_slots commands"
-    and+ action in
-    Action.Full.add_job_slots job_slots action
+  | Some { Rule_conf.Job_slots.deps; action = loc, job_slots } ->
+    let dir = Expander.dir expander in
+    let job_slots =
+      let open Memo.O in
+      let jobs = !Clflags.concurrency in
+      let var = Env.Var.of_string "DUNE_JOBS" in
+      let action =
+        let open Action_builder.O in
+        let+ () = Action_builder.env_var var
+        and+ action =
+          Action_unexpanded.expand_no_targets
+            job_slots
+            Sandbox_config.needs_sandboxing
+            ~loc
+            ~chdir:dir
+            ~deps
+            ~expander
+            ~what:"job_slots commands"
+        in
+        if Action.is_dynamic action.action
+        then User_error.raise ~loc [ Pp.text "job_slots cannot use dynamic-run." ];
+        Action.Full.add_env (Env.add Env.empty ~var ~value:(Int.to_string jobs)) action
+      in
+      let+ stdout = Super_context.execute_action_stdout sctx ~loc ~dir action in
+      let stdout = String.trim stdout in
+      match Int.of_string stdout with
+      | Some n when n > 0 -> min n jobs
+      | Some _ | None ->
+        User_error.raise
+          ~loc
+          [ Pp.textf
+              "The job_slots command must print a positive integer, but it printed %S."
+              stdout
+          ]
+    in
+    Action_builder.map action ~f:(Action.Full.add_job_slots job_slots)
 ;;
 
 let add_user_rule
@@ -105,7 +129,7 @@ let add_user_rule
   let action =
     let build =
       interpret_and_add_locks ~expander rule.locks action.build
-      |> interpret_and_add_job_slots ~expander rule.job_slots
+      |> interpret_and_add_job_slots sctx ~expander rule.job_slots
     in
     { action with Action_builder.With_targets.build }
   in
@@ -193,7 +217,8 @@ let user_rule sctx ~dir ~expander (rule : Rule_conf.t) =
     let () = validate_corrections ~rule in
     let* action =
       let chdir = Expander.dir expander in
-      Action_unexpanded.expand
+      Action_unexpanded.expand_with_formatted_diffs
+        sctx
         (snd rule.action)
         sandbox
         ~loc:(fst rule.action)
@@ -230,7 +255,7 @@ let user_rule sctx ~dir ~expander (rule : Rule_conf.t) =
          | [] -> Code_error.raise "empty list of aliases" []
          | aliases ->
            interpret_and_add_locks ~expander rule.locks action.build
-           |> interpret_and_add_job_slots ~expander rule.job_slots
+           |> interpret_and_add_job_slots sctx ~expander rule.job_slots
            |> Alias_rules.add sctx ~aliases ~loc:rule.loc
        in
        None)
@@ -284,7 +309,9 @@ let copy_files sctx ~dir ~expander ~src_dir (def : Copy_files.t) =
       Source_tree.find_dir src_in_src
       >>= (function
        | Some _ -> Memo.return true
-       | None -> Load_rules.is_under_directory_target src_in_build)
+       | None ->
+         Path.Build.append_source (Context.build_dir context) src_in_src
+         |> Load_rules.is_under_directory_target)
   in
   if not exists_or_generated
   then
@@ -378,7 +405,8 @@ let alias sctx ~dir ~expander (alias_conf : Alias_conf.t) =
      | Some (action_loc, action) ->
        let action =
          let chdir = Expander.dir expander in
-         Action_unexpanded.expand_no_targets
+         Action_unexpanded.expand_no_targets_with_formatted_diffs
+           sctx
            action
            Sandbox_config.no_special_requirements
            ~loc:action_loc

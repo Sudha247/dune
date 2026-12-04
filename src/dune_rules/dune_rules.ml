@@ -33,7 +33,9 @@ module Ml_sources = Ml_sources
 module Scope = Scope
 module Module = Module
 module Dune_file = Dune_file
+module Rule_plugin_runner = Rule_plugin_runner
 module Artifact_substitution = Artifact_substitution
+module Mach_o = Mach_o
 module Dune_load = Dune_load
 module Opam_create = Opam_create
 module Link_mode = Link_mode
@@ -75,9 +77,7 @@ end
 
 module Pkg_rules = struct
   let all_filtered_depexts = Pkg_rules.all_filtered_depexts
-  let pkg_digest_of_project_dependency = Pkg_rules.pkg_digest_of_project_dependency
-
-  module Pkg_digest = Pkg_rules.Pkg_digest
+  let bin_paths_for_packages = Pkg_rules.bin_paths_for_packages
 end
 
 module For_tests = struct

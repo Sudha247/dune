@@ -35,6 +35,22 @@ let local_package_dependencies
     List.filter regular ~f:(Fun.negate (Package_name.equal Dune_dep.name)))
 ;;
 
+let local_package_dependencies_with_depopts
+      (local_package : Local_package.For_solver.t)
+      ~env
+      ~with_test
+      ~packages
+      ~dune_version
+  =
+  local_package_dependencies local_package ~env ~with_test ~packages ~dune_version
+  |> Result.map ~f:(fun depends ->
+    let depopts =
+      List.filter_map local_package.depopts ~f:(fun (depopt : Package_dependency.t) ->
+        Option.some_if (Package_name.Map.mem packages depopt.name) depopt.name)
+    in
+    depends @ depopts)
+;;
+
 let simplify_filter get_solver_var =
   OpamFilter.partial_eval (fun var ->
     match OpamVariable.Full.scope var with
@@ -607,7 +623,7 @@ let opam_package_to_lock_file_pkg_single
      platforms. [lockfile_field_choice value] creates a choice with a single
      possible value predicated by the platform this package is enabled on. *)
   let lockfile_field_choice value =
-    Lock_dir.Conditional_choice.singleton_multi [ solver_env ] value
+    Lock_dir.Conditional_choice.singleton_multi [ Solver_env.variables solver_env ] value
   in
   let build_command =
     Option.map build_command ~f:lockfile_field_choice
@@ -647,7 +663,10 @@ let opam_package_to_lock_file_pkg_single
   let depends = lockfile_field_choice depends in
   let enabled_on_platforms =
     if portable_lock_dir
-    then [ Solver_env.remove_all_except_platform_specific solver_env ]
+    then
+      [ Solver_env.Variables.remove_all_except_platform_specific
+          (Solver_env.variables solver_env)
+      ]
     else []
   in
   { Lock_dir.Pkg.build_command

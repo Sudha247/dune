@@ -3,59 +3,12 @@ open Stdune.Action_types
 open Action_intf.Exec
 
 module Exec_result = struct
-  module Error = struct
-    type t =
-      | User of User_message.t
-      | Code of Code_error.t
-      | Sys of string
-      | Unix of Unix.error * string * string
-      | Nonreproducible_build_cancelled
-
-    (* We can't capture raw backtraces since they are not marshallable.
-       We can convert those to marshallable backtrace slots, but we can't convert them
-       back to re-raise exceptions with preserved backtraces. *)
-    let of_exn (e : exn) =
-      match e with
-      | User_error.E msg -> User msg
-      | Code_error.E err -> Code err
-      | Sys_error msg -> Sys msg
-      | Unix.Unix_error (err, call, args) -> Unix (err, call, args)
-      | Memo.Non_reproducible Scheduler.Run.Build_cancelled ->
-        Nonreproducible_build_cancelled
-      | Memo.Cycle_error.E _ as e ->
-        (* [Memo.Cycle_error.t] is hard to serialize and can only be raised during action
-           execution with the dynamic dependencies plugin, which is not production-ready yet.
-           For now, we just re-reraise it.
-        *)
-        reraise e
-      | e ->
-        Code
-          { message = "unable to serialize exception"
-          ; data = [ "exn", Exn.to_dyn e ]
-          ; loc = None
-          }
-    ;;
-
-    let to_exn (t : t) =
-      match t with
-      | User msg -> User_error.E msg
-      | Code err -> Code_error.E err
-      | Sys msg -> Sys_error msg
-      | Unix (err, call, args) -> Unix.Unix_error (err, call, args)
-      | Nonreproducible_build_cancelled ->
-        Memo.Non_reproducible Scheduler.Run.Build_cancelled
-    ;;
-  end
-
-  type ok = { dynamic_deps_stages : (Dep.Set.t * Dep.Facts.t) list }
-  type t = (ok, Error.t list) Result.t
+  type t = (unit, Exn_with_backtrace.t list) Result.t
 
   let ok_exn (t : t) =
     match t with
     | Ok t -> Fiber.return t
-    | Error errs ->
-      Fiber.reraise_all
-        (List.map errs ~f:(fun e -> Exn_with_backtrace.capture (Error.to_exn e)))
+    | Error errs -> Fiber.reraise_all errs
   ;;
 end
 
@@ -108,7 +61,10 @@ let rec exec t ~ectx ~eenv : unit Fiber.t =
       { eenv with exit_codes }
     in
     exec t ~ectx ~eenv
-  | Chdir (dir, t) -> exec t ~ectx ~eenv:{ eenv with working_dir = dir }
+  | Chdir (dir, t) ->
+    let dir = Path.build dir in
+    Path.mkdir_p dir;
+    exec t ~ectx ~eenv:{ eenv with working_dir = dir }
   | Setenv (var, value, t) ->
     exec
       t
@@ -121,8 +77,13 @@ let rec exec t ~ectx ~eenv : unit Fiber.t =
   | Redirect_out (outputs, fn, perm, t) ->
     let fn = Path.build fn in
     redirect_out t ~ectx ~eenv outputs ~perm fn
+  | Redirect_out_atomic (fn, t) -> redirect_out_atomic t ~ectx ~eenv fn
   | Redirect_in (inputs, fn, t) -> redirect_in t ~ectx ~eenv inputs fn
   | Ignore (outputs, t) -> redirect_out t ~ectx ~eenv ~perm:Normal outputs Dev_null.path
+  | If_file_exists (path, t) ->
+    (match Path.Untracked.stat path with
+     | Ok { st_kind = S_REG; _ } -> exec t ~ectx ~eenv
+     | Ok _ | Error _ -> Fiber.return ())
   | Progn ts -> exec_list ts ~ectx ~eenv
   | Concurrent ts ->
     Fiber.parallel_iter ts ~f:(fun t ->
@@ -135,20 +96,19 @@ let rec exec t ~ectx ~eenv : unit Fiber.t =
       in
       exec t ~ectx ~eenv)
   | Echo strs ->
-    let () =
-      String.concat strs ~sep:" " |> output_string (Process.Io.out_channel eenv.stdout_to)
-    in
+    Process.Io.write_stdout
+      eenv.stdout_to
+      ~loc:ectx.rule_loc
+      (String.concat strs ~sep:" ");
     Fiber.return ()
   | Cat xs ->
-    List.iter xs ~f:(fun fn ->
-      Io.with_file_in fn ~f:(fun ic ->
-        Io.copy_channels ic (Process.Io.out_channel eenv.stdout_to)));
+    Process.Io.cat eenv.stdout_to ~loc:ectx.rule_loc xs;
     Fiber.return ()
   | Copy (src, dst) ->
     let dst = Path.build dst in
     let copy_file ~src ~dst =
       Path.parent dst |> Option.iter ~f:Path.mkdir_p;
-      Io.copy_file ~src ~dst ()
+      Io.copy_file ~overwrite:true ~src ~dst ()
     in
     let mkdir ~src:_ ~dst = Path.mkdir_p dst in
     let on_unsupported ~src kind =
@@ -165,18 +125,18 @@ let rec exec t ~ectx ~eenv : unit Fiber.t =
 
            [Copy] stays file-oriented by default. We only use recursive copying
            when [dst] is a directory target. *)
-      match ectx.targets with
-      | Some { dirs; _ } when Filename.Set.mem dirs (Path.basename dst) ->
-        Tree_copy.copy ~src ~dst ~copy_file ~mkdir ~on_unsupported ()
+      match ectx.metadata.purpose with
+      | Build_job (Some { dirs; _ }) when Filename.Set.mem dirs (Path.basename dst) ->
+        Tree_traversal.traverse ~src ~dst ~on_file:copy_file ~mkdir ~on_unsupported ()
       | _ -> copy_file ~src ~dst
     in
     Fiber.return ()
   | Symlink (src, dst) when Sys.win32 -> exec (Copy (src, dst)) ~ectx ~eenv
   | Symlink (src, dst) ->
-    Io.portable_symlink ~src ~dst:(Path.build dst);
+    Io.portable_symlink ~overwrite:true ~src ~dst:(Path.build dst);
     Fiber.return ()
   | Hardlink (src, dst) ->
-    Io.portable_hardlink ~src ~dst:(Path.build dst);
+    Io.portable_hardlink ~overwrite:true ~src ~dst:(Path.build dst);
     Fiber.return ()
   | System command ->
     let prog, arg =
@@ -228,6 +188,21 @@ let rec exec t ~ectx ~eenv : unit Fiber.t =
 
 and redirect_out t ~ectx ~eenv ~perm outputs fn =
   redirect t ~ectx ~eenv ~out:(outputs, fn, perm) ()
+
+and redirect_out_atomic t ~ectx ~eenv fn =
+  let fn = Path.build fn in
+  let temporary =
+    Temp.temp_in_dir
+      File
+      ~dir:(Path.parent_exn fn)
+      ~prefix:"dune-atomic-output"
+      ~suffix:"tmp"
+  in
+  Fiber.finalize_now
+    ~finally:(fun () -> Temp.destroy File temporary)
+    (fun () ->
+       let+ () = redirect_out t ~ectx ~eenv ~perm:Normal Stdout temporary in
+       Fpath.rename_exn (Path.to_string temporary) (Path.to_string fn))
 
 and redirect_in t ~ectx ~eenv inputs fn = redirect t ~ectx ~eenv ~in_:(inputs, fn) ()
 
@@ -306,51 +281,17 @@ and exec_pipe outputs ts ~ectx ~eenv : unit Fiber.t =
 type input =
   { targets : Targets.Validated.t option (* Some Jane Street actions use [None] *)
   ; root : Path.t
-  ; context : Build_context.t option
   ; env : Env.t
   ; rule_loc : Loc.t
   ; execution_parameters : Execution_parameters.t
   ; sandbox : Process.Sandbox.t option
   ; action : Action.t
-  ; job_slots : Action.t option
+  ; job_slots : int
   }
-
-(* The command runs with one job slot, before the action reserves its own job
-   slots. Its standard output goes to a temporary file, like the stages of a
-   pipe. *)
-let eval_job_slots job_slots ~ectx ~(eenv : env) =
-  match job_slots with
-  | None -> Fiber.return 1
-  | Some t ->
-    let jobs = !Clflags.concurrency in
-    let eenv =
-      { eenv with
-        env =
-          Env.add
-            eenv.env
-            ~var:(Env.Var.of_string "DUNE_JOBS")
-            ~value:(Int.to_string jobs)
-      }
-    in
-    let out = Dtemp.file ~prefix:"dune-job-slots-" ~suffix:".stdout" in
-    let+ () = redirect_out t ~ectx ~eenv ~perm:Normal Stdout out in
-    let stdout = String.trim (Io.read_file_exn out) in
-    Dtemp.destroy File out;
-    (match Int.of_string stdout with
-     | Some n when n > 0 -> min n jobs
-     | Some _ | None ->
-       User_error.raise
-         ~loc:ectx.rule_loc
-         [ Pp.textf
-             "The job_slots command must print a positive integer, but it printed %S."
-             stdout
-         ])
-;;
 
 let exec
       { targets
       ; root
-      ; context
       ; env
       ; rule_loc
       ; execution_parameters
@@ -360,16 +301,15 @@ let exec
       }
       ~build_deps
   =
-  let dynamic_deps_stages = ref [] in
+  let env =
+    Dtemp.add_to_env env ~purpose:(Process_metadata.Build_job targets)
+    |> Env.add ~var:(Env.Var.of_string "DUNE_JOB_SLOTS") ~value:(Int.to_string job_slots)
+  in
   let ectx =
     let metadata =
       Process_metadata.create ~purpose:(Process_metadata.Build_job targets) ()
     in
-    let build_deps deps =
-      let+ facts = build_deps deps in
-      dynamic_deps_stages := (deps, facts) :: !dynamic_deps_stages
-    in
-    { targets; root; metadata; context; sandbox; rule_loc; build_deps }
+    { root; metadata = { metadata with job_slots }; sandbox; rule_loc; build_deps }
   and eenv =
     let env =
       match
@@ -410,23 +350,5 @@ let exec
     ; exit_codes = Predicate.create (Int.equal 0)
     }
   in
-  let open Fiber.O in
-  Fiber.collect_errors (fun () ->
-    let* job_slots = eval_job_slots job_slots ~ectx ~eenv in
-    let ectx = { ectx with metadata = { ectx.metadata with job_slots } } in
-    let eenv =
-      { eenv with
-        env =
-          Env.add
-            eenv.env
-            ~var:(Env.Var.of_string "DUNE_JOB_SLOTS")
-            ~value:(Int.to_string job_slots)
-      }
-    in
-    exec t ~ectx ~eenv)
-  >>| function
-  | Ok () -> Ok { Exec_result.dynamic_deps_stages = List.rev !dynamic_deps_stages }
-  | Error exns ->
-    Error
-      (List.map exns ~f:(fun (e : Exn_with_backtrace.t) -> Exec_result.Error.of_exn e.exn))
+  Fiber.collect_errors (fun () -> exec t ~ectx ~eenv)
 ;;

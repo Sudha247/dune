@@ -5,6 +5,7 @@
     the user in [Dune_lang.Action.t] *)
 
 open Import
+open Action_types
 module Ext : module type of Action_intf.Ext
 include module type of Action_intf.Exec
 
@@ -37,42 +38,67 @@ module Prog : sig
   val ok_exn : t -> Path.t
 end
 
-include
-  Action_intf.Ast
-  with type program := Prog.t
-  with type path := Path.t
-  with type target := Path.Build.t
-  with type string := string
-  with type ext :=
-    (module Ext.Instance with type target = Path.Build.t and type path = Path.t)
+type t =
+  | Run of
+      { prog : Prog.t
+      ; args : string Appendable_list.t
+      ; can_run_in_action_runner : bool
+      }
+  | With_accepted_exit_codes of int Predicate_lang.t * t
+  | Chdir of Path.Build.t * t
+  | Setenv of string * string * t
+  | Redirect_out of Outputs.t * Path.Build.t * File_perm.t * t
+  | Redirect_out_atomic of Path.Build.t * t
+  | Redirect_in of Inputs.t * Path.t * t
+  | Ignore of Outputs.t * t
+  | If_file_exists of Path.t * t
+  | Progn of t list
+  | Concurrent of t list
+  | Echo of string list
+  | Cat of Path.t list
+  | Copy of Path.t * Path.Build.t
+  | Symlink of Path.t * Path.Build.t
+  | Hardlink of Path.t * Path.Build.t
+  | System of string
+  | Bash of
+      { script : string
+      ; can_run_in_action_runner : bool
+      }
+  | Write_file of Path.Build.t * File_perm.t * string
+  | Rename of Path.Build.t * Path.Build.t
+  | Remove_tree of Path.Build.t
+  | Mkdir of Path.Build.t
+  | Pipe of Outputs.t * t list
+  | Diff of (Path.t, Path.Build.t) Diff.t
+  | Extension of
+      (module Ext.Instance with type target = Path.Build.t and type path = Path.t)
 
-include
-  Action_intf.Helpers
-  with type program := Prog.t
-  with type path := Path.t
-  with type target := Path.Build.t
-  with type string := string
-  with type t := t
+val run : Prog.t -> string list -> t
+val chdir : Path.Build.t -> t -> t
+val with_stdout_to_atomic : Path.Build.t -> t -> t
+val with_stdout_to : ?perm:File_perm.t -> Path.Build.t -> t -> t
+val with_outputs_to : ?perm:File_perm.t -> Path.Build.t -> t -> t
+val progn : t list -> t
+val concurrent : t list -> t
+val if_file_exists : Path.t -> t -> t
+val echo : string list -> t
+val cat : Path.t list -> t
+val copy : Path.t -> Path.Build.t -> t
+val write_file : ?perm:File_perm.t -> Path.Build.t -> string -> t
+val remove_tree : Path.Build.t -> t
+val mkdir : Path.Build.t -> t
+
+val diff
+  :  ?optional:bool
+  -> ?mode:Diff.Mode.t
+  -> ?directory_diffs:bool
+  -> Path.t
+  -> Path.Build.t
+  -> t
 
 include Monoid with type t := t
 
-module For_shell : sig
-  include
-    Action_intf.Ast
-    with type program := string
-    with type path := string
-    with type target := string
-    with type string := string
-    with type ext := Sexp.t
-end
-
-(** Convert the action to a format suitable for printing *)
-val for_shell : t -> For_shell.t
-
 val digest : Dune_digest.Manual.t -> t -> unit
-
-(** Return the list of directories the action chdirs to *)
-val chdirs : t -> Path.Build.Set.t
 
 (** The empty action that does nothing. *)
 val empty : t
@@ -110,10 +136,8 @@ module Full : sig
         (** Whether spawned processes can be subject to an additional sandbox policy. *)
       ; sandbox : Sandbox_config.t
       ; corrections : Corrections.t option
-      ; job_slots : action option
-        (** An action that prints the number of job slots that the action
-            takes. This lets an action that runs its own parallel work, such as
-            another build system, reserve the capacity that it uses. *)
+      ; job_slots : int Memo.t option
+        (** The number of slots to reserve, computed only on a cache miss. *)
       }
   end
 
@@ -134,6 +158,9 @@ module Full : sig
     -> t
 
   val map : t -> f:(action -> action) -> t
+  val progn : t list -> t
+  val concurrent : t list -> t
+  val pipe : Stdune.Action_types.Outputs.t -> t list -> t
 
   (** The various [add_xxx] functions merge the given value with the existing
       field of the action. *)
@@ -144,7 +171,7 @@ module Full : sig
   val add_can_go_in_shared_cache : bool -> t -> t
   val disable_sandbox_policy : t -> t
   val add_corrections : Corrections.t -> t -> t
-  val add_job_slots : action -> t -> t
+  val add_job_slots : int Memo.t -> t -> t
 
   include Monoid with type t := t
 end

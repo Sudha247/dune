@@ -1,5 +1,13 @@
 (rule
- (with-stdout-to
-  c_flags.sexp
-  (run %{ocaml} %{dep:c_flags.ml})))
+ (enabled_if
+  (= %{os_type} "Win32"))
+ (target c_flags.sexp)
+ (action
+  (write-file %{target} "()\n")))
 
+(rule
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (target c_flags.sexp)
+ (action
+  (write-file %{target} "(-Wall -O3 -funroll-loops)\n")))

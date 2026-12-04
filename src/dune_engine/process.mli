@@ -64,6 +64,12 @@ module Io : sig
   (** Return a buffered channel for this output. The channel is created lazily. *)
   val out_channel : output t -> out_channel
 
+  (** Write in-memory output, respecting the stdout policy. *)
+  val write_stdout : output t -> loc:Loc.t -> string -> unit
+
+  (** Copy files to stdout in order, respecting the stdout policy. *)
+  val cat : output t -> loc:Loc.t -> Path.t list -> unit
+
   (** Create a [t] representing redirecting the input or to a file or reading
       input from the file. The returned channel can only be used by a single
       call to {!run}. If you want to use it multiple times, you need to use
@@ -89,6 +95,17 @@ module Build : sig
   val run_id : t -> Run_id.t
   val cancellation : t -> Fiber.Cancel.t
   val action_runner : t -> Action_runner.t option
+
+  (** [exited] must be filled after the plugin process has been reaped. *)
+  val register_rule_plugin
+    :  t
+    -> initialized:unit Rpc.Server.Session.t option Fiber.Ivar.t
+    -> exited:unit Fiber.Ivar.t
+    -> unit
+
+  (** Close plugin RPC sessions and wait for their processes to exit. *)
+  val complete_rule_plugins : t -> unit Fiber.t
+
   val get : unit -> t option
   val with_ : t -> (unit -> 'a Fiber.t) -> 'a Fiber.t
   val cancel_current : unit -> unit Fiber.t
@@ -114,6 +131,21 @@ val run
   -> ?metadata:Process_metadata.t
   -> ?build:Build.t
   -> ?sandbox:Sandbox.t
+  -> (unit, 'a) Failure_mode.t
+  -> Path.t
+  -> string list
+  -> 'a Fiber.t
+
+(** Run a dynamic action with a job slot that can be lent to dependency builds. *)
+val run_with_job_slot
+  :  job_slot:Scheduler.Job_slot.t
+  -> dir:Path.t
+  -> display:Display.t
+  -> stdout_to:Io.output Io.t
+  -> stderr_to:Io.output Io.t
+  -> stdin_from:Io.input Io.t
+  -> env:Env.t
+  -> metadata:Process_metadata.t
   -> (unit, 'a) Failure_mode.t
   -> Path.t
   -> string list

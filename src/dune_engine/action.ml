@@ -1,75 +1,7 @@
 open Import
 open Stdune.Action_types
 module Ext = Action_intf.Ext
-
-module type T = sig
-  type t
-end
-
 include Action_intf.Exec
-
-module Make
-    (Program : T)
-    (Path : T)
-    (Target : T)
-    (String : T)
-    (Extension : T)
-    (Ast :
-       Action_intf.Ast
-       with type program := Program.t
-       with type path := Path.t
-       with type target := Target.t
-       with type string := String.t
-        and type ext := Extension.t) =
-struct
-  include Ast
-
-  let run prog args =
-    Run { prog; args = Appendable_list.of_list args; can_run_in_action_runner = true }
-  ;;
-
-  let chdir path t = Chdir (path, t)
-  let setenv var value t = Setenv (var, value, t)
-
-  let with_stdout_to ?(perm = File_perm.Normal) path t =
-    Redirect_out (Stdout, path, perm, t)
-  ;;
-
-  let with_stderr_to ?(perm = File_perm.Normal) path t =
-    Redirect_out (Stderr, path, perm, t)
-  ;;
-
-  let with_outputs_to ?(perm = File_perm.Normal) path t =
-    Redirect_out (Outputs, path, perm, t)
-  ;;
-
-  let with_stdin_from path t = Redirect_in (Stdin, path, t)
-  let ignore_stdout t = Ignore (Stdout, t)
-  let ignore_stderr t = Ignore (Stderr, t)
-  let ignore_outputs t = Ignore (Outputs, t)
-  let progn ts = Progn ts
-  let concurrent ts = Concurrent ts
-  let echo s = Echo s
-  let cat ps = Cat ps
-  let copy a b = Copy (a, b)
-  let symlink a b = Symlink (a, b)
-  let system s = System s
-  let bash script = Bash { script; can_run_in_action_runner = true }
-  let write_file ?(perm = File_perm.Normal) p s = Write_file (p, perm, s)
-  let rename a b = Rename (a, b)
-  let remove_tree path = Remove_tree path
-  let mkdir path = Mkdir path
-
-  let diff
-        ?(optional = false)
-        ?(mode = Diff.Mode.Text)
-        ?(directory_diffs = true)
-        file1
-        file2
-    =
-    Diff { optional; mode; directory_diffs; file1; file2 }
-  ;;
-end
 
 module Prog = struct
   module Not_found = struct
@@ -107,23 +39,72 @@ module Prog = struct
   ;;
 end
 
-module Encode_ext = struct
-  type t =
-    (module Ext.Instance
-       with type target = Stdune.Path.Build.t
-        and type path = Stdune.Path.t)
-end
+type t =
+  | Run of
+      { prog : Prog.t
+      ; args : string Appendable_list.t
+      ; can_run_in_action_runner : bool
+      }
+  | With_accepted_exit_codes of int Predicate_lang.t * t
+  | Chdir of Path.Build.t * t
+  | Setenv of string * string * t
+  | Redirect_out of Outputs.t * Path.Build.t * File_perm.t * t
+  | Redirect_out_atomic of Path.Build.t * t
+  | Redirect_in of Inputs.t * Path.t * t
+  | Ignore of Outputs.t * t
+  | If_file_exists of Path.t * t
+  | Progn of t list
+  | Concurrent of t list
+  | Echo of string list
+  | Cat of Path.t list
+  | Copy of Path.t * Path.Build.t
+  | Symlink of Path.t * Path.Build.t
+  | Hardlink of Path.t * Path.Build.t
+  | System of string
+  | Bash of
+      { script : string
+      ; can_run_in_action_runner : bool
+      }
+  | Write_file of Path.Build.t * File_perm.t * string
+  | Rename of Path.Build.t * Path.Build.t
+  | Remove_tree of Path.Build.t
+  | Mkdir of Path.Build.t
+  | Pipe of Outputs.t * t list
+  | Diff of (Path.t, Path.Build.t) Diff.t
+  | Extension of
+      (module Ext.Instance with type target = Path.Build.t and type path = Path.t)
 
-module type Ast =
-  Action_intf.Ast
-  with type program = Prog.t
-  with type path = Path.t
-  with type target = Path.Build.t
-  with type string = String.t
-   and type ext = Encode_ext.t
+let run prog args =
+  Run { prog; args = Appendable_list.of_list args; can_run_in_action_runner = true }
+;;
 
-module rec Ast : Ast = Ast
-include Make (Prog) (Stdune.Path) (Stdune.Path.Build) (String) (Encode_ext) (Ast)
+let chdir path t = Chdir (path, t)
+let with_stdout_to_atomic path t = Redirect_out_atomic (path, t)
+let with_stdout_to ?(perm = File_perm.Normal) path t = Redirect_out (Stdout, path, perm, t)
+
+let with_outputs_to ?(perm = File_perm.Normal) path t =
+  Redirect_out (Outputs, path, perm, t)
+;;
+
+let progn ts = Progn ts
+let concurrent ts = Concurrent ts
+let if_file_exists path t = If_file_exists (path, t)
+let echo s = Echo s
+let cat ps = Cat ps
+let copy a b = Copy (a, b)
+let write_file ?(perm = File_perm.Normal) p s = Write_file (p, perm, s)
+let remove_tree path = Remove_tree path
+let mkdir path = Mkdir path
+
+let diff
+      ?(optional = false)
+      ?(mode = Diff.Mode.Text)
+      ?(directory_diffs = true)
+      file1
+      file2
+  =
+  Diff { optional; mode; directory_diffs; file1; file2 }
+;;
 
 include Monoid.Make (struct
     type nonrec t = t
@@ -138,56 +119,6 @@ include Monoid.Make (struct
     ;;
   end)
 
-type string = String.t
-
-module For_shell = struct
-  module type Ast =
-    Action_intf.Ast
-    with type program = string
-    with type path = string
-    with type target = string
-    with type string = string
-    with type ext = Sexp.t
-
-  module rec Ast : Ast = Ast
-  include Make (String) (String) (String) (String) (Sexp) (Ast)
-end
-
-module Relativise = Action_mapper.Make (Ast) (For_shell.Ast)
-
-let for_shell t =
-  let rec loop t ~dir ~f_program ~f_string ~f_path ~f_target ~f_ext =
-    match t with
-    | Symlink (src, dst) ->
-      let src =
-        match Path.Build.parent dst with
-        | None -> Path.to_string src
-        | Some from -> Path.reach ~from:(Path.build from) src
-      in
-      let dst = Path.reach ~from:dir (Path.build dst) in
-      For_shell.Symlink (src, dst)
-    | t ->
-      Relativise.map_one_step loop t ~dir ~f_program ~f_string ~f_path ~f_target ~f_ext
-  in
-  let f_path ~dir x = Path.reach x ~from:dir in
-  let f_target ~dir x = Path.reach (Path.build x) ~from:dir in
-  loop
-    t
-    ~dir:Path.root
-    ~f_string:(fun ~dir:_ x -> x)
-    ~f_path
-    ~f_target
-    ~f_ext:(fun ~dir (module A) ->
-      A.Spec.encode
-        A.v
-        (fun p -> Sexp.Atom (f_path p ~dir))
-        (fun p -> Sexp.Atom (f_target p ~dir)))
-    ~f_program:(fun ~dir x ->
-      match x with
-      | Ok p -> Path.reach p ~from:dir
-      | Error e -> Filename.to_string e.program)
-;;
-
 let digest =
   let open Dune_digest.Manual in
   let digest_outputs d outputs = repr d Outputs.repr outputs in
@@ -201,7 +132,11 @@ let digest =
   in
   let digest_path d ~dir path = string d (Path.reach path ~from:dir) in
   let digest_target d ~dir target = string d (Path.reach (Path.build target) ~from:dir) in
-  let digest_ext d ~dir ((module A) : Encode_ext.t) =
+  let digest_ext
+        d
+        ~dir
+        (module A : Ext.Instance with type target = Path.Build.t and type path = Path.t)
+    =
     repr
       d
       Sexp.repr
@@ -223,8 +158,8 @@ let digest =
       loop d t ~dir
     | Chdir (path, t) ->
       int d 2;
-      digest_path d ~dir path;
-      loop d t ~dir:path
+      digest_target d ~dir path;
+      loop d t ~dir:(Path.build path)
     | Setenv (var, value, t) ->
       int d 3;
       string d var;
@@ -240,6 +175,10 @@ let digest =
       int d 5;
       digest_inputs d inputs;
       digest_path d ~dir path;
+      loop d t ~dir
+    | Redirect_out_atomic (target, t) ->
+      int d 24;
+      digest_target d ~dir target;
       loop d t ~dir
     | Ignore (outputs, t) ->
       int d 6;
@@ -309,53 +248,12 @@ let digest =
     | System command ->
       int d 22;
       string d command
+    | If_file_exists (path, t) ->
+      int d 23;
+      digest_path d ~dir path;
+      loop d t ~dir
   in
   fun d t -> loop d t ~dir:Path.root
-;;
-
-let fold_one_step t ~init:acc ~f =
-  match t with
-  | Chdir (_, t)
-  | Setenv (_, _, t)
-  | Redirect_out (_, _, _, t)
-  | Redirect_in (_, _, t)
-  | Ignore (_, t)
-  | With_accepted_exit_codes (_, t) -> f acc t
-  | Progn l | Pipe (_, l) | Concurrent l -> List.fold_left l ~init:acc ~f
-  | Run _
-  | Echo _
-  | Cat _
-  | Copy _
-  | Symlink _
-  | Hardlink _
-  | System _
-  | Bash _
-  | Write_file _
-  | Rename _
-  | Remove_tree _
-  | Mkdir _
-  | Diff _
-  | Extension _ -> acc
-;;
-
-include Action_mapper.Make (Ast) (Ast)
-
-(* TODO change [chdir] to use [Path.Build.t] in the directory. This will be
-   easier once [Action.t] is split off from the dune lang's action *)
-let chdirs =
-  let rec loop acc t =
-    let acc =
-      match t with
-      | Chdir (dir, _) ->
-        (match Path.as_in_build_dir dir with
-         | None ->
-           Code_error.raise "chdir outside the build directory" [ "dir", Path.to_dyn dir ]
-         | Some dir -> Path.Build.Set.add acc dir)
-      | _ -> acc
-    in
-    fold_one_step t ~init:acc ~f:loop
-  in
-  fun t -> loop Path.Build.Set.empty t
 ;;
 
 let empty = Progn []
@@ -365,8 +263,10 @@ let exists t ~leaf ~extension =
     | Chdir (_, t)
     | Setenv (_, _, t)
     | Redirect_out (_, _, _, t)
+    | Redirect_out_atomic (_, t)
     | Redirect_in (_, _, t)
     | Ignore (_, t)
+    | If_file_exists (_, t)
     | With_accepted_exit_codes (_, t) -> loop t
     | Progn l | Pipe (_, l) | Concurrent l -> List.exists l ~f:loop
     | Extension extension_ -> extension extension_
@@ -394,63 +294,79 @@ let maybe_sandbox_path sandbox p =
   | Some p -> Path.build (Sandbox.map_path sandbox p)
 ;;
 
-let sandbox t sandbox : t =
-  map
-    t
-    ~dir:Path.root
-    ~f_string:(fun ~dir:_ x -> x)
-    ~f_path:(fun ~dir:_ p -> maybe_sandbox_path sandbox p)
-    ~f_target:(fun ~dir:_ p -> Sandbox.map_path sandbox p)
-    ~f_program:(fun ~dir:_ p -> Result.map p ~f:(maybe_sandbox_path sandbox))
-    ~f_ext:(fun ~dir:_ (module A) ->
-      let module A = struct
-        include A
+let sandbox t sandbox =
+  let path = maybe_sandbox_path sandbox in
+  let target = Sandbox.map_path sandbox in
+  let rec loop = function
+    | Run ({ prog; _ } as run) -> Run { run with prog = Result.map prog ~f:path }
+    | With_accepted_exit_codes (pred, t) -> With_accepted_exit_codes (pred, loop t)
+    | Chdir (dir, t) -> Chdir (target dir, loop t)
+    | Setenv (var, value, t) -> Setenv (var, value, loop t)
+    | Redirect_out (outputs, fn, perm, t) ->
+      Redirect_out (outputs, target fn, perm, loop t)
+    | Redirect_in (inputs, fn, t) -> Redirect_in (inputs, path fn, loop t)
+    | Redirect_out_atomic (fn, t) -> Redirect_out_atomic (target fn, loop t)
+    | Ignore (outputs, t) -> Ignore (outputs, loop t)
+    | If_file_exists (p, t) -> If_file_exists (path p, loop t)
+    | Progn l -> Progn (List.map l ~f:loop)
+    | Concurrent l -> Concurrent (List.map l ~f:loop)
+    | (Echo _ | System _ | Bash _) as t -> t
+    | Cat xs -> Cat (List.map xs ~f:path)
+    | Copy (src, dst) -> Copy (path src, target dst)
+    | Symlink (src, dst) -> Symlink (path src, target dst)
+    | Hardlink (src, dst) -> Hardlink (path src, target dst)
+    | Write_file (fn, perm, contents) -> Write_file (target fn, perm, contents)
+    | Rename (src, dst) -> Rename (target src, target dst)
+    | Remove_tree dir -> Remove_tree (target dir)
+    | Mkdir dir -> Mkdir (target dir)
+    | Pipe (outputs, l) -> Pipe (outputs, List.map l ~f:loop)
+    | Diff ({ file1; file2; _ } as diff) ->
+      Diff { diff with file1 = path file1; file2 = target file2 }
+    | Extension (module A) ->
+      Extension
+        (module struct
+          include A
 
-        let v = Spec.bimap v (maybe_sandbox_path sandbox) (Sandbox.map_path sandbox)
-      end
-      in
-      (module A))
+          let v = Spec.bimap v path target
+        end)
+  in
+  loop t
 ;;
 
 type is_useful =
   | Clearly_not
   | Maybe
 
-let is_useful_to memoize =
+let is_useful_to_memoize t =
   let rec loop t =
     match t with
     | Chdir (_, t) -> loop t
     | Setenv (_, _, t) -> loop t
-    | Redirect_out (_, _, _, t) -> memoize || loop t
+    | Redirect_out _ | Redirect_out_atomic _ -> true
     | Redirect_in (_, _, t) -> loop t
-    | Ignore (_, t) | With_accepted_exit_codes (_, t) -> loop t
+    | Ignore (_, t) | If_file_exists (_, t) | With_accepted_exit_codes (_, t) -> loop t
     | Progn l | Pipe (_, l) | Concurrent l -> List.exists l ~f:loop
     | Echo _ -> false
-    | Cat _ -> memoize
-    | Copy _ -> memoize
+    | Cat _ -> true
+    | Copy _ -> true
     | Symlink _ -> false
     | Hardlink _ -> false
     | Write_file _ -> true
-    | Rename _ -> memoize
+    | Rename _ -> true
     | Remove_tree _ -> false
     | Diff _ -> false
     | Mkdir _ -> false
     | Run _ -> true
     | System _ -> true
     | Bash _ -> true
-    | Extension (module A) -> A.Spec.is_useful_to ~memoize
+    | Extension (module A) -> A.Spec.is_useful_to_memoize
   in
-  fun t ->
-    match loop t with
-    | true -> Maybe
-    | false -> Clearly_not
+  match loop t with
+  | true -> Maybe
+  | false -> Clearly_not
 ;;
 
-let is_useful_to_memoize = is_useful_to true
-
 module Full = struct
-  type action = t
-
   module Props = struct
     type t =
       { env : Env.t
@@ -459,7 +375,7 @@ module Full = struct
       ; can_use_sandbox_policy : bool
       ; sandbox : Sandbox_config.t
       ; corrections : Corrections.t option
-      ; job_slots : action option
+      ; job_slots : int Memo.t option
       }
 
     let empty =
@@ -581,6 +497,33 @@ module Full = struct
   ;;
 
   let map t ~f = { t with action = f t.action }
+
+  let make_from_children action children =
+    let props =
+      List.fold_left
+        children
+        ~init:
+          (Props.make
+             ~env:Env.empty
+             ~locks:[]
+             ~can_go_in_shared_cache:!Clflags.can_go_in_shared_cache_default
+             ~sandbox:Sandbox_config.default
+             ~corrections:None)
+        ~f:(fun props child -> Props.combine props child.props)
+    in
+    { action; props }
+  ;;
+
+  let action_values children = List.map children ~f:(fun child -> child.action)
+  let progn children = make_from_children (Progn (action_values children)) children
+
+  let concurrent children =
+    make_from_children (Concurrent (action_values children)) children
+  ;;
+
+  let pipe outputs children =
+    make_from_children (Pipe (outputs, action_values children)) children
+  ;;
 
   let add_env env t =
     if Env.is_empty env then t else { t with props = Props.add_env t.props env }

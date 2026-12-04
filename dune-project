@@ -1,8 +1,10 @@
-(lang dune 3.25)
+(lang dune 3.26)
 ;;         ^^^^
 ;; When changing the version, don't forget to regenerate *.opam files
 ;; by running [$ dune build @opam --auto-promote].
 (name dune)
+
+(format_generated_corrections false)
 
 (generate_opam_files true)
 (opam_file_location inside_opam_directory)
@@ -17,6 +19,8 @@
 ;; This is required to allow Dune to access OxCaml variable. It
 ;; won't affect the behaviour of Dune if OxCaml is not available.
 (using oxcaml 0.1)
+
+(using plugin 0.1)
 
 (license MIT)
 (maintainers "Jane Street Group, LLC <opensource@janestreet.com>")
@@ -119,7 +123,9 @@ Among other things, dune-configurator allows one to:
  (name dune-site)
  (dir otherlibs/dune-site)
  (synopsis "Embed locations information inside executable and libraries")
- (depends (dune-private-libs (= :version)))
+ (depends
+  (dune-private-libs (= :version))
+  (dune-build-info :with-test))
  (description ""))
 
 (package
@@ -149,6 +155,26 @@ Among other things, dune-configurator allows one to:
   (stdune (= :version))
   base-unix)
  (description "Specialization of dune-rpc to Lwt"))
+
+(package
+ (name dune-rules-plugin)
+ (dir otherlibs/dune-rules-plugin)
+ (synopsis "Transport-independent API for writing Dune rule plugins")
+ (depends
+  (dune-rpc (= :version))
+  (csexp (>= 1.5.0)))
+ (description "Experimental API for generating Dune rules from plugins."))
+
+(package
+ (name dune-rules-plugin-lwt)
+ (dir otherlibs/dune-rules-plugin-lwt)
+ (synopsis "API for writing Dune rule plugins using Lwt")
+ (depends
+  (dune-rules-plugin (= :version))
+  (dune-rpc-lwt (= :version))
+  (lwt (>= 5.6.0))
+  base-unix)
+ (description "Lwt specialization of the experimental Dune rule plugin API."))
 
 (package
  (name dyn)
