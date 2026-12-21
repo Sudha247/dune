@@ -56,7 +56,13 @@ let compiler_pins = Memo.O.(Pkg.Lock.project_pins >>| Pin.DB.filter_compilers)
 
 (* Solve the tool [name] into its lock dir, solving [local_package] with the
    settings of [lock_dir_config]. *)
-let solve ~name ~(lock_dir_config : Workspace.Lock_dir.t) ~project_pins ~local_package =
+let solve
+      ~name
+      ~(lock_dir_config : Workspace.Lock_dir.t)
+      ~project_pins
+      ~preferred_versions
+      ~local_package
+  =
   let open Memo.O in
   let* solver_env_from_current_system =
     Pkg.Pkg_common.poll_solver_env_from_current_system () |> Memo.of_reproducible_fiber
@@ -79,6 +85,7 @@ let solve ~name ~(lock_dir_config : Workspace.Lock_dir.t) ~project_pins ~local_p
          ~dune_version
          ~local_packages
          ~project_pins
+         ~preferred_versions
          ~solver_env_from_current_system
          ~version_preference:None
          ~lock_dirs:[ lock_dir ]
@@ -278,7 +285,12 @@ let lock_dev_tool_at_version dev_tool version =
       |> Path.external_
       |> Workspace.lock_dir workspace
     in
-    solve ~name ~lock_dir_config ~project_pins:compiler_pins ~local_package
+    solve
+      ~name
+      ~lock_dir_config
+      ~project_pins:compiler_pins
+      ~preferred_versions:Package_name.Map.empty
+      ~local_package
   else Memo.return ()
 ;;
 
@@ -290,19 +302,25 @@ let lock_ocamlformat () =
 let lock_tool_group (group : Workspace.Tool_group.t) =
   let open Memo.O in
   let name = Workspace.Tool_group.name group in
-  let* lock_dir_config, project_pins =
+  let* lock_dir_config, project_pins, preferred_versions =
     match group.lock_dir with
-    | Lock_dir lock_dir -> Memo.return (lock_dir, Pin.DB.empty)
+    | Lock_dir lock_dir -> Memo.return (lock_dir, Pin.DB.empty, Package_name.Map.empty)
     | Inherit { context = _, context; shared_packages = _ } ->
       let+ lock_dir_config =
         let+ workspace = Workspace.workspace ()
         and+ path = Dune_rules.Lock_dir.get_path context in
         Option.value path ~default:(Path.source Dune_rules.Lock_dir.default_source_path)
         |> Workspace.lock_dir workspace
-      and+ project_pins = Pkg.Lock.project_pins in
-      lock_dir_config, project_pins
+      and+ project_pins = Pkg.Lock.project_pins
+      and+ parent = Dune_rules.Lock_dir.parent_lock_dir group ~context
+      and+ platform = Dune_rules.Lock_dir.Sys_vars.solver_env in
+      let preferred_versions =
+        Lock_dir.packages_on_platform parent ~platform
+        |> Package_name.Map.map ~f:(fun (pkg : Lock_dir.Pkg.t) -> pkg.info.version)
+      in
+      lock_dir_config, project_pins, preferred_versions
   and* local_package = Dune_rules.Lock_dir.tool_group_package group in
-  solve ~name ~lock_dir_config ~project_pins ~local_package
+  solve ~name ~lock_dir_config ~project_pins ~preferred_versions ~local_package
 ;;
 
 (* A tool group named after a builtin dev tool replaces it. Like the builtin,
