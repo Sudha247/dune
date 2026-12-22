@@ -1164,6 +1164,50 @@ let files (path : Path.t) =
       ((Path.build build_dir, files), Dep.Set.of_source_files ~files ~empty_directories)
 ;;
 
+(* The extra files of a package in a lock directory: for each file, its path
+   relative to [files_dir] and a digest of its contents. We keep a digest so
+   that the result, which is cached, does not hold the contents of every file.
+   The files are read one by one because a lock directory can be in the build
+   directory, where there is no function to digest a whole directory. *)
+let extra_files files_dir =
+  let* (prefix, paths), (_ : Dep.Set.t) = files files_dir in
+  Path.Set.to_list paths
+  |> Memo.parallel_map ~f:(fun path ->
+    let+ contents = Build_system.read_file path in
+    Path.drop_prefix_exn path ~prefix, Digest.string contents)
+;;
+
+let files_dir universe (info : Pkg_info.t) =
+  let+ lock_dir = Package_universe.lock_dir_path universe >>| Option.value_exn
+  and+ lock = Package_universe.lock_dir universe in
+  let version =
+    Option.some_if (Dune_pkg.Lock_dir.uses_versioned_paths lock) info.version
+  in
+  Dune_pkg.Lock_dir.Pkg.files_dir info.name version ~lock_dir
+;;
+
+(* The packages locked by both [universe] and [parent] whose extra files
+   differ. *)
+let different_extra_files universe ~platform ~parent =
+  let packages universe =
+    Package_universe.lock_dir universe
+    >>| Dune_pkg.Lock_dir.packages_on_platform ~platform
+  in
+  let read universe (pkg : Lock_dir.Pkg.t) =
+    files_dir universe pkg.info >>= extra_files
+  in
+  let* mine = packages universe
+  and* theirs = packages parent in
+  Package.Name.Map.merge mine theirs ~f:(fun _ a b -> Option.both a b)
+  |> Package.Name.Map.to_list
+  |> Memo.List.filter_map ~f:(fun (name, (a, b)) ->
+    let+ a = read universe a
+    and+ b = read parent b in
+    let same = List.equal (Tuple.T2.equal Path.Local.equal Digest.equal) a b in
+    Option.some_if (not same) name)
+  >>| Package.Name.Set.of_list
+;;
+
 module DB = struct
   let default_system_provided = Package.Name.Set.singleton Dune_pkg.Dune_dep.name
 
@@ -1182,7 +1226,13 @@ module DB = struct
       ; parent : Context_name.t option
       }
 
-    let of_lock_dir (lock_dir : Dune_pkg.Lock_dir.t) ~platform ~system_provided ~parent =
+    let of_lock_dir
+          (lock_dir : Dune_pkg.Lock_dir.t)
+          ~platform
+          ~system_provided
+          ~parent
+          ~different_extra_files
+      =
       let candidates =
         Option.map parent ~f:(fun (ctx, lock, _, _) ->
           ctx, Dune_pkg.Lock_dir.packages_on_platform lock ~platform)
@@ -1232,6 +1282,7 @@ module DB = struct
             let* other = Package.Name.Map.find pkgs name in
             Option.some_if
               (Pkg.equal_on_platform ~platform pkg other
+               && (not (Package.Name.Set.mem different_extra_files name))
                && List.for_all deps ~f:(fun { dep_pkg; _ } ->
                  Option.is_some
                    (Package.Name.Table.find_exn cache dep_pkg.info.name).parent))
@@ -1288,18 +1339,25 @@ module DB = struct
                     "invalid context"
                     [ "context", Context_name.to_dyn ctx ])
            in
-           let+ lock_dir = Package_universe.lock_dir universe
-           and+ platform = Lock_dir.Sys_vars.solver_env
-           and+ parent =
+           let* lock_dir = Package_universe.lock_dir universe
+           and* platform = Lock_dir.Sys_vars.solver_env
+           and* parent =
              match universe with
              | Tool name -> Lock_dir.tool_parent name
              | Dependencies _ -> Memo.return None
+           in
+           let+ different_extra_files =
+             match parent with
+             | None -> Memo.return Package.Name.Set.empty
+             | Some (ctx, _, _, _) ->
+               different_extra_files universe ~platform ~parent:(Dependencies ctx)
            in
            let pkg_table =
              Pkg_table.of_lock_dir
                lock_dir
                ~platform
                ~parent
+               ~different_extra_files
                ~system_provided:default_system_provided
            in
            { id = Id.gen (); pkg_table })
@@ -1377,15 +1435,7 @@ end = struct
       let* depends =
         Memo.parallel_map deps ~f:(fun { DB.Pkg_table.dep_pkg; dep_loc } ->
           resolve db dep_loc dep_pkg.info.name package_universe)
-      and+ files_dir =
-        let+ lock_dir_path =
-          Package_universe.lock_dir_path package_universe >>| Option.value_exn
-        and+ lock_dir = Package_universe.lock_dir package_universe in
-        let version =
-          Option.some_if (Dune_pkg.Lock_dir.uses_versioned_paths lock_dir) info.version
-        in
-        Dune_pkg.Lock_dir.Pkg.files_dir info.name version ~lock_dir:lock_dir_path
-      in
+      and+ files_dir = files_dir package_universe info in
       let id = Pkg.Id.gen () in
       let write_paths = Paths.make package_universe package in
       let install_command = choose_for_current_platform install_command in
